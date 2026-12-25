@@ -24,6 +24,13 @@ targets = [
 [features]
 default = ["dynamic_debug"]
 dev-log = []
+kvm = [
+    "ax-cpu/virtualization",
+    "dep:axaddrspace",
+    "dep:axvm-execution",
+    "dep:axvm-types",
+    "dep:page-table-generic",
+]
 ext4 = ["ax-runtime/ext4fs"]
 fat = ["ax-runtime/fatfs"]
 memtrack = ["ax-alloc/tracking"]
@@ -64,6 +71,10 @@ rdif-audio = { workspace = true, optional = true }
 ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
+axaddrspace = { workspace = true, optional = true }
+axvm-execution = { workspace = true, optional = true }
+axvm-types = { workspace = true, optional = true }
+page-table-generic = { workspace = true, optional = true }
 ax-display.workspace = true
 ax-graphics.workspace = true
 linux-drm-uapi.workspace = true
@@ -203,6 +214,13 @@ somehal.workspace = true
 ax-graphics = { workspace = true, features = ["host-test"] }
 loom.workspace = true
 ax-runtime = { workspace = true, features = ["host-test", "smp"] }
+
+[target.'cfg(all(target_arch = "x86_64", not(target_os = "none")))'.dev-dependencies]
+ax-cpu = { workspace = true, features = ["virtualization"] }
+axaddrspace.workspace = true
+axvm-execution.workspace = true
+axvm-types.workspace = true
+page-table-generic.workspace = true
 
 [[test]]
 name = "axtest_kernel"

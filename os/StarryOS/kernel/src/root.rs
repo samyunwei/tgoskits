@@ -55,6 +55,8 @@ mod time;
 mod tracepoint;
 mod trap;
 mod uprobe;
+#[cfg(all(target_arch = "x86_64", any(feature = "kvm", test)))]
+pub mod virt;
 
 #[cfg(all(test, axtest))]
 mod alloc_audit_axtest;
