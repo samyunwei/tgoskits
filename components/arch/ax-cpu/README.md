@@ -108,7 +108,7 @@ x86 `Vcpu` 持有 VMCS/VMCB、拦截位图、寄存器镜像及 `GuestXstate`。
 
 VMX 与 SVM 共用 `entry/xstate.S`。`XstateLayout` 保存本核 CPUID 0xD 布局，按硬件尺寸借用宿主与客户机内存；支持 FXSAVE、XSAVE 和 XSAVES 路径，不使用固定大小的客户机扩展状态数组。进入 Rust 前恢复宿主 FP、CR2、SYSCALL 与 TLS 寄存器。迁核绑定检查布局一致性；AMX、CET、XFD 和 supervisor 扩展状态仍需相应硬件证据。
 
-`ExecutionMode` 从客户机 EFER、CR0 和本后端 CS.L 编码得出；`CrAccessInfo` 保留完整 16 位 LMSW 操作数。`invalidate_ept` 在同一汇编块中执行 INVEPT 并取得失败标志，远端失效与页表回收仍归上层。原 `x86_vcpu` 软件包已经删除，设备、端口、MSR 模拟及客户机内存访问策略位于 AxVM。
+`ExecutionMode` 从客户机 EFER、CR0 和本后端 CS.L 编码得出；`CrAccessInfo` 保留完整 16 位 LMSW 操作数。`SvmFeatures` 统一解码 `CPUID.8000000AH` 的客户机 ASID 数量、`NP`、`NRIPS`、`VmcbClean` 与 `FlushByAsid` 硬件能力。`Vcpu::run` 默认在每次 SVM `VMRUN` 前执行全量 TLB 失效并清零 `clean_bits`；上层已自行维护物理核 ASID 代际、二阶段页表回收代际与单核多 VMCB 切换失效契约时，可通过 `SvmControls::arm_next_entry_tlb` 单次武装下一次进入的 `VmcbTlbControl` 与 `VmcbCleanBits`，`ax-cpu` 在 `bind` 时探测 `SvmFeatures`，在硬件不支持时分别自动升级为全量失效或清零 `clean_bits`。`invalidate_ept` 在同一汇编块中执行 INVEPT 并取得失败标志，远端失效与页表回收仍归上层。原 `x86_vcpu` 软件包已经删除，设备、端口、MSR 模拟及客户机内存访问策略位于 AxVM。
 
 ## 5. 集成验证
 

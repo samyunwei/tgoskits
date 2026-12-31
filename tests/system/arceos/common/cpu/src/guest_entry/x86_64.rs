@@ -4,7 +4,8 @@ mod vmx;
 
 use ax_cpu::virtualization::{
     Backend, ControlMemory, PerCpu, Readable, StateMemory, SvmControlMemory, SvmControls,
-    SvmExitCode, SvmIntercept, VmcbTlbControl, Writeable, set_vmcb_segment,
+    SvmExitCode, SvmFeatures, SvmIntercept, VmcbCleanBits, VmcbTlbControl, Writeable,
+    set_vmcb_segment,
 };
 use support::ControlPages;
 
@@ -260,15 +261,104 @@ pub fn run() {
             avx,
         );
 
-        for (reason, expected_rip, length) in [
+        assert_eq!(
+            SvmFeatures::decode(1, 0),
+            SvmFeatures {
+                max_guest_asid: 0,
+                nested_paging: false,
+                nrip_save: false,
+                vmcb_clean: false,
+                flush_by_asid: false,
+            }
+        );
+        assert_eq!(
+            SvmFeatures::decode(8, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6)),
+            SvmFeatures {
+                max_guest_asid: 7,
+                nested_paging: true,
+                nrip_save: true,
+                vmcb_clean: true,
+                flush_by_asid: true,
+            }
+        );
+
+        let steady_clean = VmcbCleanBits::INTERCEPTS
+            | VmcbCleanBits::IOPM
+            | VmcbCleanBits::ASID
+            | VmcbCleanBits::TPR
+            | VmcbCleanBits::NP
+            | VmcbCleanBits::CR_X
+            | VmcbCleanBits::DR_X
+            | VmcbCleanBits::DT
+            | VmcbCleanBits::SEG
+            | VmcbCleanBits::CR2;
+        let expected_clean = if SvmFeatures::current().vmcb_clean {
+            steady_clean.bits()
+        } else {
+            0
+        };
+        for (step, (reason, expected_rip, length)) in [
             (SvmExitCode::Vmmcall, 14, 3),
             (SvmExitCode::Ioio, 39, 1),
             (SvmExitCode::Vmmcall, 40, 3),
             (SvmExitCode::Msr, 49, 2),
             (SvmExitCode::Vmmcall, 51, 3),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let host_fp = fp::HostFp::begin(avx);
-            guest.run().unwrap();
+            if step == 0 || step == 2 {
+                // `step == 2` omits `arm_next_entry_tlb` to prove one-shot
+                // consumption reverts to `FlushAll` and empty `clean_bits`.
+                guest.run().unwrap();
+                assert_eq!(
+                    guest
+                        .svm_controls()
+                        .unwrap()
+                        .image()
+                        .control
+                        .clean_bits
+                        .get(),
+                    0
+                );
+                assert_eq!(
+                    guest
+                        .svm_controls()
+                        .unwrap()
+                        .image()
+                        .control
+                        .tlb_control
+                        .get(),
+                    VmcbTlbControl::FlushAll as u8
+                );
+            } else {
+                guest
+                    .svm_controls_mut()
+                    .unwrap()
+                    .arm_next_entry_tlb(VmcbTlbControl::DoNothing, steady_clean);
+                guest.run().unwrap();
+                assert_eq!(
+                    guest
+                        .svm_controls()
+                        .unwrap()
+                        .image()
+                        .control
+                        .clean_bits
+                        .get(),
+                    expected_clean
+                );
+                assert_eq!(
+                    guest
+                        .svm_controls()
+                        .unwrap()
+                        .image()
+                        .control
+                        .tlb_control
+                        .get(),
+                    VmcbTlbControl::DoNothing as u8
+                );
+            }
             host_fp.finish();
             let exit = guest.svm_controls().unwrap().image().exit_info();
             assert_eq!(exit.exit_code, Ok(reason));

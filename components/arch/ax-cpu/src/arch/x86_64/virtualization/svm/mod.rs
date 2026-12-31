@@ -15,4 +15,4 @@ mod instructions;
 pub use instructions::{clear_gif, set_gif};
 
 mod controls;
-pub use controls::{SvmControlMemory, SvmControls};
+pub use controls::{SvmControlMemory, SvmControls, SvmFeatures};

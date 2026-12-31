@@ -1,8 +1,9 @@
 //! CPU-owned x86 guest state and synchronous hardware lifecycle.
 
 use super::{
-    Backend, GuestXstate, Readable, SvmControls, SvmEntryContext, SvmExitInfo, VcpuControlMemory,
-    VmxControls, VmxEntryContext, VmxEntryFailure, VmxExitInfo, Writeable, clear_gif, set_gif,
+    Backend, GuestXstate, Readable, SvmControls, SvmEntryContext, SvmExitInfo, SvmFeatures,
+    VcpuControlMemory, VmxControls, VmxEntryContext, VmxEntryFailure, VmxExitInfo, Writeable,
+    clear_gif, set_gif,
 };
 use crate::{
     registers::GeneralRegisters,
@@ -52,6 +53,7 @@ enum Machine<M: ControlMemory> {
     Svm {
         controls: SvmControls<M>,
         entry: SvmEntryContext,
+        features: SvmFeatures,
     },
 }
 
@@ -87,7 +89,11 @@ impl<M: ControlMemory> Vcpu<M> {
             (Some(Backend::Svm), VcpuControlMemory::Svm(memory)) => {
                 let controls = SvmControls::new(memory)?;
                 let entry = SvmEntryContext::new(controls.host_address());
-                Machine::Svm { controls, entry }
+                Machine::Svm {
+                    controls,
+                    entry,
+                    features: SvmFeatures::default(),
+                }
             }
             _ => return Err(VirtualizationError::Unavailable),
         };
@@ -231,13 +237,21 @@ impl<M: ControlMemory> Vcpu<M> {
         }
         // SAFETY: the caller retains the privileged CPU and its configuration.
         unsafe { self.xstate.check_current_cpu()? };
-        if let Machine::Vmx { controls, ept, .. } = &mut self.machine {
-            // SAFETY: pinning covers the complete binding. Refresh hardware
-            // facts on every bind so migration cannot reuse another CPU's limits.
-            let capability = unsafe { super::vmx::EptCapabilities::current()? };
-            // SAFETY: the caller grants exclusive current-VMCS ownership.
-            unsafe { controls.bind()? };
-            *ept = Some(capability);
+        match &mut self.machine {
+            Machine::Vmx { controls, ept, .. } => {
+                // SAFETY: pinning covers the complete binding. Refresh hardware
+                // facts on every bind so migration cannot reuse another CPU's limits.
+                let capability = unsafe { super::vmx::EptCapabilities::current()? };
+                // SAFETY: the caller grants exclusive current-VMCS ownership.
+                unsafe { controls.bind()? };
+                *ept = Some(capability);
+            }
+            Machine::Svm {
+                controls, features, ..
+            } => {
+                controls.take_next_entry_tlb();
+                *features = SvmFeatures::current();
+            }
         }
         self.bound = true;
         Ok(())
@@ -252,17 +266,24 @@ impl<M: ControlMemory> Vcpu<M> {
         if !self.bound {
             return Err(VirtualizationError::NotEnabled);
         }
-        if let Machine::Vmx {
-            controls,
-            launched,
-            ept,
-            ..
-        } = &mut self.machine
-        {
-            // SAFETY: this is the stopped VMCS's original binding CPU.
-            unsafe { controls.unbind()? };
-            *launched = false;
-            *ept = None;
+        match &mut self.machine {
+            Machine::Vmx {
+                controls,
+                launched,
+                ept,
+                ..
+            } => {
+                // SAFETY: this is the stopped VMCS's original binding CPU.
+                unsafe { controls.unbind()? };
+                *launched = false;
+                *ept = None;
+            }
+            Machine::Svm {
+                controls, features, ..
+            } => {
+                controls.take_next_entry_tlb();
+                *features = SvmFeatures::default();
+            }
         }
         self.bound = false;
         Ok(())
@@ -280,6 +301,9 @@ impl<M: ControlMemory> Vcpu<M> {
     /// machine controls. The host controls interception and mapping permissions.
     pub unsafe fn run(&mut self) -> Result<Exit, RunError> {
         if !self.bound {
+            if let Machine::Svm { controls, .. } = &mut self.machine {
+                controls.take_next_entry_tlb();
+            }
             return Err(VirtualizationError::NotEnabled.into());
         }
         match &mut self.machine {
@@ -310,16 +334,29 @@ impl<M: ControlMemory> Vcpu<M> {
                 *launched = true;
                 Ok(Exit::Vmx(controls.exit_info()?))
             }
-            Machine::Svm { controls, entry } => {
+            Machine::Svm {
+                controls,
+                entry,
+                features,
+            } => {
+                let (raw_tlb, raw_clean) = controls.take_next_entry_tlb();
+                let tlb = match raw_tlb {
+                    super::VmcbTlbControl::FlushGuest
+                    | super::VmcbTlbControl::FlushGuestNonGlobal
+                        if !features.flush_by_asid =>
+                    {
+                        super::VmcbTlbControl::FlushAll
+                    }
+                    other => other,
+                };
+                let clean = if features.vmcb_clean {
+                    raw_clean.bits()
+                } else {
+                    0
+                };
                 controls.image_mut().state.rax.set(entry.guest_regs.rax);
-                // ASID reuse and nested table mutation must not retain any
-                // prior translation. FlushAll requires no flush-by-ASID feature.
-                controls
-                    .image_mut()
-                    .control
-                    .tlb_control
-                    .set(super::VmcbTlbControl::FlushAll as u8);
-                controls.image_mut().control.clean_bits.set(0);
+                controls.image_mut().control.tlb_control.set(tlb as u8);
+                controls.image_mut().control.clean_bits.set(clean);
                 // SAFETY: the caller owns enabled SVM and the complete mapping
                 // lifetime. No Rust runs with guest VMLOAD/FP banks installed.
                 unsafe {
