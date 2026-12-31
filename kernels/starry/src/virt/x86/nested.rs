@@ -1,6 +1,8 @@
 //! Shared 4 KiB second-stage page-table adapter for MM-authorized RAM grants.
 //! Descriptor encoding and root ownership come from `axaddrspace`.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use ax_memory_addr::{PAGE_SIZE_4K as PAGE, PhysAddr, VirtAddr};
 use ax_mm::paging::PagingAllocator;
 use ax_plat::mem::phys_to_virt;
@@ -13,6 +15,31 @@ use crate::{Errno, StarryError, StarryResult};
 /// Exclusive guest physical-address upper bound of a 4-level x86 nested table.
 pub(super) const FOUR_LEVEL_GPA_LIMIT: usize = 1usize << 48;
 
+static RETIRED_STAGE2_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of a live stage-2 page-table root paired with the monotonic
+/// stage-2 retirement epoch sampled while `SecondaryInterval` pins that table.
+///
+/// Because [`NestedPageTable::drop`] increments `RETIRED_STAGE2_EPOCH` before
+/// `self.inner` returns the root frame to `PagingAllocator`, any recycled root
+/// `PhysAddr` observed by a later `SecondaryInterval` carries a strictly larger
+/// `retired_epoch`, preventing stale NPT TLB retention without widening
+/// `Runner::run_on`'s `PhysAddr` closure boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NestedRootSnapshot {
+    pub(super) root: PhysAddr,
+    pub(super) retired_epoch: u64,
+}
+
+impl NestedRootSnapshot {
+    pub(super) fn observe_live(root: PhysAddr) -> Self {
+        Self {
+            root,
+            retired_epoch: RETIRED_STAGE2_EPOCH.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Bounded 4-level second-stage page table using `PagingAllocator` for
 /// intermediate directories and MM-borrowed 4 KiB leaves for guest RAM.
 pub(super) struct NestedPageTable<M>
@@ -22,6 +49,19 @@ where
 {
     gpa_limit: usize,
     inner: PageTable<M, PagingAllocator>,
+}
+
+impl<M> Drop for NestedPageTable<M>
+where
+    M: TableMeta,
+    M::P: PageTableEntry<PteConfig = MappingFlags>,
+{
+    fn drop(&mut self) {
+        // Runs before `self.inner` drops and returns the root frame to
+        // `PagingAllocator`, so any subsequent allocation recycling the same
+        // root `PhysAddr` observes an incremented `RETIRED_STAGE2_EPOCH`.
+        RETIRED_STAGE2_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl<M> NestedPageTable<M>

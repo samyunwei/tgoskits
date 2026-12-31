@@ -93,7 +93,10 @@ mod tests {
         sync::Mutex,
         virt::{
             HostVm, UserRegion,
-            x86::{ept::Ept, nested::address},
+            x86::{
+                ept::Ept,
+                nested::{NestedRootSnapshot, address},
+            },
         },
     };
 
@@ -253,6 +256,10 @@ mod tests {
             bounded.query(GuestPhysAddr::from(PAGE)),
             Err(AddrSpaceError::Unmapped { .. })
         ));
+        let before_drop = NestedRootSnapshot::observe_live(sample_frame);
+        drop(bounded);
+        let after_drop = NestedRootSnapshot::observe_live(sample_frame);
+        assert!(after_drop.retired_epoch > before_drop.retired_epoch);
     }
 
     fn verify_host_vm_aliases_and_mm_revocation<T, M>(expected_ro: MappingFlags)

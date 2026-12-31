@@ -4,16 +4,16 @@
 use alloc::sync::Arc;
 use core::{
     arch::x86_64::__cpuid,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use ax_cpu::{
     PhysAddr,
     virtualization::{
         Backend, Exit as HardwareExit, GuestXstate, PerCpu, Readable, SvmControlMemory,
-        SvmExitCode, SvmExitInfo, SvmIntercept, Vcpu, VcpuControlMemory, VirtualizationError,
-        VmcbCrIntercept, VmcbExceptionIntercept, VmcbImage, VmcbNestedControl, VmcbSegment,
-        Writeable, XstateLayout,
+        SvmExitCode, SvmExitInfo, SvmFeatures, SvmIntercept, Vcpu, VcpuControlMemory,
+        VirtualizationError, VmcbCleanBits, VmcbCrIntercept, VmcbExceptionIntercept, VmcbImage,
+        VmcbNestedControl, VmcbSegment, Writeable, XstateLayout,
     },
 };
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
@@ -26,16 +26,15 @@ use kvm_uapi::{KvmDtable as Table, KvmRegs as Regs, KvmSegment as Segment, KvmSr
 
 use super::{
     EntryFailure, Exit, State, X86Exit,
+    nested::NestedRootSnapshot,
     pages::Pages,
     state::{self, from_vmcb_segment, vmcb_attr},
+    svm_tlb::{SvmCpuLocal, SvmTlbState},
 };
 use crate::{Errno, StarryError, StarryResult, sync::PreemptIrqSaveGuard};
 
 const CPUID_EXT_MAX: u32 = 0x8000_0000;
 const CPUID_SVM_REV: u32 = 0x8000_000a;
-const SVM_FEAT_NP: u32 = 1 << 0;
-const SVM_FEAT_NRIPS: u32 = 1 << 3;
-const SVM_REQUIRED_FEATURES: u32 = SVM_FEAT_NP | SVM_FEAT_NRIPS;
 const MSR_VM_CR: u32 = 0xc001_0114;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
@@ -68,13 +67,8 @@ const EVENTINJ_TYPE_INTR: u32 = 0 << 8;
 const EVENTINJ_TYPE_EXCP: u32 = 3 << 8;
 const EVENTINJ_TYPE_SOFT: u32 = 4 << 8;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SvmCaps {
-    max_guest_asid: u32,
-}
-
 /// Decodes raw AMD SVM capability leaves (`CPUID.8000_0000H`, `CPUID.8000_000AH`,
-/// and `MSR_VM_CR`).
+/// and `MSR_VM_CR`) via [`SvmFeatures::decode`].
 ///
 /// Requires unlocked SVM (`VM_CR.SVMDIS == 0`), at least one non-zero guest
 /// ASID (ASID 0 is host-reserved per AMD64 APM Vol. 2 §15.16), hardware Nested
@@ -85,21 +79,19 @@ const fn decode_svm_caps(
     rev_ebx: u32,
     rev_edx: u32,
     vm_cr: u64,
-) -> Option<SvmCaps> {
-    if ext_max_eax < CPUID_SVM_REV
-        || rev_ebx < 2
-        || rev_edx & SVM_REQUIRED_FEATURES != SVM_REQUIRED_FEATURES
-        || vm_cr & VM_CR_SVMDIS != 0
-    {
+) -> Option<SvmFeatures> {
+    if ext_max_eax < CPUID_SVM_REV || vm_cr & VM_CR_SVMDIS != 0 {
         return None;
     }
-    Some(SvmCaps {
-        max_guest_asid: rev_ebx - 1,
-    })
+    let features = SvmFeatures::decode(rev_ebx, rev_edx);
+    if features.max_guest_asid == 0 || !features.nested_paging || !features.nrip_save {
+        return None;
+    }
+    Some(features)
 }
 
 /// Queries unlocked AMD SVM, Nested Paging, and `NRIPS` capabilities on the calling CPU.
-fn local_svm_caps() -> Option<SvmCaps> {
+fn local_svm_caps() -> Option<SvmFeatures> {
     let _pin = PreemptIrqSaveGuard::new();
     if Backend::detect() != Some(Backend::Svm) {
         return None;
@@ -115,31 +107,49 @@ fn local_svm_caps() -> Option<SvmCaps> {
     decode_svm_caps(ext_max_eax, leaf.ebx, leaf.edx, vm_cr)
 }
 
+#[ax_percpu::def_percpu]
+static SVM_CPU_LOCAL: SvmCpuLocal = SvmCpuLocal::new();
+
+static NEXT_VMCB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Accesses the calling physical CPU's [`SvmCpuLocal`] state within a leaf
+/// scope. Never nest across guest execution or external calls.
+///
+/// # Safety
+/// The caller must hold a migration and local-IRQ guard (`PreemptIrqSaveGuard`)
+/// and must not re-enter `with_svm_cpu_local` from the callback.
+unsafe fn with_svm_cpu_local<R>(operation: impl for<'a> FnOnce(&'a mut SvmCpuLocal) -> R) -> R {
+    // SAFETY: caller masks local IRQs and disables preemption on this CPU, and
+    // no interrupt handler touches `SVM_CPU_LOCAL`.
+    unsafe {
+        ax_percpu::with_cpu_pin(|pin| {
+            ax_percpu::with_exclusive_cpu(pin, |exclusive| {
+                SVM_CPU_LOCAL.with_current_mut(exclusive, operation)
+            })
+        })
+    }
+    .unwrap_or_else(|error| panic!("SVM CPU-local state unavailable: {error}"))
+}
+
+fn ensure_local_svm_caps() -> Option<SvmFeatures> {
+    let _guard = PreemptIrqSaveGuard::new();
+    // SAFETY: `_guard` masks local IRQs and prevents migration on this CPU.
+    if let Some(caps) = unsafe { with_svm_cpu_local(|local| local.caps) } {
+        return Some(caps);
+    }
+    let caps = local_svm_caps()?;
+    // SAFETY: `_guard` masks local IRQs and prevents migration on this CPU.
+    unsafe {
+        with_svm_cpu_local(|local| {
+            local.caps = Some(caps);
+        });
+    }
+    Some(caps)
+}
+
 pub(crate) fn available() -> bool {
-    local_svm_caps().is_some()
+    ensure_local_svm_caps().is_some()
 }
-
-struct AsidAllocator {
-    next: AtomicU32,
-}
-
-impl AsidAllocator {
-    const fn new() -> Self {
-        Self {
-            next: AtomicU32::new(0),
-        }
-    }
-
-    fn allocate(&self, max_guest_asid: u32) -> u32 {
-        let span = max_guest_asid.max(1);
-        // Relaxed is sufficient: only unique counter progression is needed,
-        // and `ax-cpu` issues `VmcbTlbControl::FlushAll` on every `VMRUN`.
-        let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        (seq % span) + 1
-    }
-}
-
-static GLOBAL_ASIDS: AsidAllocator = AsidAllocator::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SvmException {
@@ -175,7 +185,7 @@ pub(crate) struct Cpu {
     cpu: Vcpu<Pages>,
     local: PerCpu<Pages>,
     cpus: Arc<CpuSet>,
-    guest_asid: u32,
+    tlb: SvmTlbState,
     pending_exception: Option<SvmException>,
     pub(super) state: State,
 }
@@ -206,9 +216,11 @@ impl ExecutionBackend for Cpu {
     }
 
     fn invalidate(&mut self) -> Result<(), Self::Error> {
-        // AMD SVM stops hardware use of the guest ASID/`nCR3` upon `#VMEXIT`,
-        // and `ax-cpu` sets `VmcbTlbControl::FlushAll` with `clean_bits = 0`
-        // on every `VMRUN` entry before executing any guest instruction.
+        // `#VMEXIT` switches hardware back to host `ASID 0` and stops using
+        // `VMCB.nested_cr3`. Any subsequent stage-2 revocation or replacement
+        // either switches `root` or increments `NestedPageTable`'s retirement
+        // epoch before returning its root frame, forcing `FlushGuest`/`FlushAll`
+        // on the next `VMRUN` before any guest instruction executes.
         Ok(())
     }
 
@@ -230,14 +242,16 @@ impl ExecutionBackend for Cpu {
     fn retirement_failed(&mut self, failure: RetirementFailure<Self::Error>) -> ! {
         panic!(
             "active SVM binding retained on ASID {}: {failure:?}",
-            self.guest_asid
+            self.tlb.guest_asid
         )
     }
 }
 
 impl Cpu {
     pub(super) fn new(cpus: Arc<CpuSet>) -> StarryResult<Self> {
-        let caps = local_svm_caps().ok_or(Errno::ENODEV)?;
+        if ensure_local_svm_caps().is_none() {
+            return Err(Errno::ENODEV.into());
+        }
         let layout = {
             let _pin = PreemptIrqSaveGuard::new();
             // SAFETY: CPL0 execution on an SVM-capable processor with
@@ -260,15 +274,17 @@ impl Cpu {
             unsafe { Vcpu::new(VcpuControlMemory::Svm(controls), xstate) }.map_err(device_error)?
         };
         let local = PerCpu::new(Pages::new(1)?).map_err(device_error)?;
-        let guest_asid = GLOBAL_ASIDS.allocate(caps.max_guest_asid);
+        let vmcb_id = NEXT_VMCB_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(vmcb_id, 0, "SVM VMCB identifier overflow");
+        let tlb = SvmTlbState::try_new(vmcb_id)?;
         let sregs = state::reset();
-        configure_initial_vmcb(&mut cpu, guest_asid, &sregs)?;
+        configure_initial_vmcb(&mut cpu, tlb.guest_asid, &sregs)?;
 
         Ok(Self {
             cpu,
             local,
             cpus,
-            guest_asid,
+            tlb,
             pending_exception: None,
             state: State {
                 model: super::model::Model::reset(),
@@ -289,6 +305,14 @@ impl Cpu {
         validate_sregs(&sregs)?;
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
         write_sregs_to_vmcb(&sregs, self.state.regs.rflags, svm.image_mut());
+        self.tlb.clean_bits.remove(
+            VmcbCleanBits::CR_X
+                | VmcbCleanBits::DT
+                | VmcbCleanBits::SEG
+                | VmcbCleanBits::CR2
+                | VmcbCleanBits::TPR,
+        );
+        self.tlb.tlb_flush_pending = true;
         self.state.sregs = sregs;
         Ok(())
     }
@@ -299,28 +323,57 @@ impl Cpu {
         pending: Option<u8>,
         window: bool,
     ) -> StarryResult<Exit> {
+        let _pin = PreemptIrqSaveGuard::new();
+        let cpu_id = ax_percpu::this_cpu_id();
+        let snapshot = NestedRootSnapshot::observe_live(root);
         self.state.delivered = false;
-        let caps = local_svm_caps().ok_or(Errno::ENODEV)?;
-        if self.guest_asid == 0 || self.guest_asid > caps.max_guest_asid {
-            self.guest_asid = GLOBAL_ASIDS.allocate(caps.max_guest_asid);
-        }
+        let caps = ensure_local_svm_caps().ok_or(Errno::ENODEV)?;
 
         self.sync_gprs_to_cpu()?;
-        let (queued_event, attempted_irq) = self.prepare_vmcb_for_entry(root, pending, window)?;
+        self.sync_tlb_affecting_state()?;
 
-        // SAFETY: `Runner::run_on` pins and binds the local processor under
-        // D's MM interval, retaining `root` until retirement completes.
+        // SAFETY: `_pin` disables preemption and masks local IRQs on `cpu_id`.
+        let prepared = unsafe {
+            with_svm_cpu_local(|local| local.prepare_entry(cpu_id, caps, &mut self.tlb, snapshot))
+        };
+
+        let (queued_event, attempted_irq) = self.prepare_vmcb_for_entry(root, pending, window)?;
+        let clean_bits = self.tlb.effective_clean_bits(&prepared);
+        #[cfg(all(test, axtest))]
+        {
+            self.tlb.last_tlb_control = prepared.tlb_control;
+            self.tlb.last_clean_bits = clean_bits;
+        }
+
+        // SAFETY: `prepared.tlb_control` and `clean_bits` satisfy per-CPU ASID
+        // generation, stage-2 retirement-epoch ABA protection, and single-VMCB
+        // caching invariants on `cpu_id`. `ax-cpu` upgrades `FlushGuest` to
+        // `FlushAll` when `FlushByAsid` is absent and masks `clean_bits` to `0`
+        // when `VmcbClean` is absent.
+        unsafe {
+            self.cpu
+                .svm_controls_mut()
+                .ok_or(StarryError::BadState)?
+                .arm_next_entry_tlb(prepared.tlb_control, clean_bits);
+        }
+
+        // SAFETY: `Runner::run_on` pins and binds `cpu_id` under D's MM
+        // interval, retaining `root` until retirement completes.
         // `ax-cpu` brackets `VMRUN` with `CLGI`/`STGI` and restores host
         // `VMLOAD` and extended state before returning to Rust.
         let exit = match unsafe { self.cpu.run() } {
             Ok(HardwareExit::Svm(exit)) => exit,
             Ok(_) => {
+                // SAFETY: `_pin` masks local IRQs on `cpu_id`.
+                unsafe { with_svm_cpu_local(|local| local.abort_entry(&mut self.tlb)) };
                 self.rollback_unentered_events(queued_event);
                 self.sync_stopped_blocking();
                 return Err(Errno::EIO.into());
             }
             Err(e) => {
                 warn!("KVM SVM run: {e:?}");
+                // SAFETY: `_pin` masks local IRQs on `cpu_id`.
+                unsafe { with_svm_cpu_local(|local| local.abort_entry(&mut self.tlb)) };
                 self.rollback_unentered_events(queued_event);
                 self.sync_stopped_blocking();
                 return Err(Errno::EIO.into());
@@ -328,13 +381,18 @@ impl Cpu {
         };
 
         if let Some(reason) = entry_failure_reason(&exit) {
+            // SAFETY: `_pin` masks local IRQs on `cpu_id`.
+            unsafe { with_svm_cpu_local(|local| local.abort_entry(&mut self.tlb)) };
             self.rollback_unentered_events(queued_event);
             self.sync_stopped_blocking();
             return Ok(Exit::FailEntry(EntryFailure {
                 reason,
-                cpu: ax_percpu::this_cpu_id() as u32,
+                cpu: cpu_id as u32,
             }));
         }
+
+        // SAFETY: `_pin` masks local IRQs on `cpu_id`; `VMRUN` completed.
+        unsafe { with_svm_cpu_local(|local| local.commit_entry(&mut self.tlb, prepared)) };
 
         self.state.model.started = true;
         self.read_state_after_exit(exit.guest_rip)?;
@@ -343,6 +401,31 @@ impl Cpu {
         let result = self.classify_exit(exit, pending);
         self.sync_stopped_blocking();
         result
+    }
+
+    fn sync_tlb_affecting_state(&mut self) -> StarryResult {
+        let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
+        let img = svm.image_mut();
+        if img.state.g_pat.get() != self.state.model.pat {
+            img.state.g_pat.set(self.state.model.pat);
+            self.tlb.clean_bits.remove(VmcbCleanBits::NP);
+            self.tlb.tlb_flush_pending = true;
+        }
+        // Keep guest RAM backed by coherent WB caching while retaining the
+        // architectural reset CD/NW bits in `self.state.sregs.cr0` for
+        // userspace `KVM_GET_SREGS`.
+        let desired_cr0 = (img.state.cr0.get() & !CR0_CACHE_DISABLE_BITS) | CR0_ET;
+        if img.state.cr0.get() != desired_cr0 {
+            img.state.cr0.set(desired_cr0);
+            self.tlb.clean_bits.remove(VmcbCleanBits::CR_X);
+            self.tlb.tlb_flush_pending = true;
+        }
+        if img.state.efer.get() != EFER_SVME {
+            img.state.efer.set(EFER_SVME);
+            self.tlb.clean_bits.remove(VmcbCleanBits::CR_X);
+            self.tlb.tlb_flush_pending = true;
+        }
+        Ok(())
     }
 
     fn sync_gprs_to_cpu(&mut self) -> StarryResult {
@@ -387,34 +470,42 @@ impl Cpu {
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
         let img = svm.image_mut();
 
-        img.control.nested_cr3.set(root.as_usize() as u64);
-        img.control
-            .nested_ctl
-            .set(VmcbNestedControl::NP_ENABLE.bits());
-        img.control.guest_asid.set(self.guest_asid);
-        img.control.tsc_offset.set(self.state.model.tsc_offset);
+        let ncr3 = root.as_usize() as u64;
+        if img.control.nested_cr3.get() != ncr3 {
+            img.control.nested_cr3.set(ncr3);
+            self.tlb.clean_bits.remove(VmcbCleanBits::NP);
+        }
+        let nctl = VmcbNestedControl::NP_ENABLE.bits();
+        if img.control.nested_ctl.get() != nctl {
+            img.control.nested_ctl.set(nctl);
+            self.tlb.clean_bits.remove(VmcbCleanBits::NP);
+        }
+        if img.control.guest_asid.get() != self.tlb.guest_asid {
+            img.control.guest_asid.set(self.tlb.guest_asid);
+            self.tlb.clean_bits.remove(VmcbCleanBits::ASID);
+        }
+        if img.control.tsc_offset.get() != self.state.model.tsc_offset {
+            img.control.tsc_offset.set(self.state.model.tsc_offset);
+            self.tlb.clean_bits.remove(VmcbCleanBits::INTERCEPTS);
+        }
         // AMD64 APM Vol. 2 §15.10.2 leaves `next_rip` unmodified on `#VMEXIT`s
         // that do not record a sequential target; zeroing it before `VMRUN`
         // guarantees non-zero `exit.guest_next_rip` came from this exit.
         img.control.next_rip.set(0);
         img.control.insn_len.set(0);
 
-        img.state.g_pat.set(self.state.model.pat);
         img.state.sysenter_cs.set(self.state.model.sysenter[0]);
         img.state.sysenter_esp.set(self.state.model.sysenter[1]);
         img.state.sysenter_eip.set(self.state.model.sysenter[2]);
-        // Keep guest RAM backed by coherent WB caching while retaining the
-        // architectural reset CD/NW bits in `self.state.sregs.cr0` for
-        // userspace `KVM_GET_SREGS`.
-        img.state
-            .cr0
-            .set((img.state.cr0.get() & !CR0_CACHE_DISABLE_BITS) | CR0_ET);
-        img.state.efer.set(EFER_SVME);
-        img.state.cpl.set(effective_cpl(
+        let desired_cpl = effective_cpl(
             self.state.sregs.cr0,
             self.state.regs.rflags,
             self.state.sregs.ss.dpl,
-        ));
+        );
+        if img.state.cpl.get() != desired_cpl {
+            img.state.cpl.set(desired_cpl);
+            self.tlb.clean_bits.remove(VmcbCleanBits::SEG);
+        }
 
         // I/O can complete while the VMCB is unbound. Reconcile any cleared
         // instruction shadow before deciding whether to inject an IRQ.
@@ -422,6 +513,7 @@ impl Cpu {
             let bits = img.control.int_state.get();
             if bits & SVM_INT_STATE_SHADOW != 0 {
                 img.control.int_state.set(bits & !SVM_INT_STATE_SHADOW);
+                self.tlb.clean_bits.remove(VmcbCleanBits::TPR);
             }
         }
         let shadow = self.state.interrupt_shadow
@@ -438,23 +530,26 @@ impl Cpu {
 
         let cr8 = (self.state.sregs.cr8 as u32) & 0xf;
         let waiting_irq = pending.is_some() && inject_irq.is_none();
-        if event_inj == 0 && (waiting_irq || window) {
+        let want_vintr = event_inj == 0 && (waiting_irq || window);
+        let desired_int_ctl = if want_vintr {
             // Virtual-IRQ injection with `V_IGN_TPR` and priority `0xf` forces
             // `#VMEXIT(VINTR)` once `RFLAGS.IF == 1` and any interrupt shadow
             // clears, without delivering a dummy vector.
-            img.control.int_control.set(
-                SVM_INT_CTL_V_INTR_MASKING
-                    | SVM_INT_CTL_V_IRQ
-                    | SVM_INT_CTL_V_INTR_PRIO_MASK
-                    | SVM_INT_CTL_V_IGN_TPR
-                    | cr8,
-            );
-            img.control.set_intercept(SvmIntercept::Vintr, true);
+            SVM_INT_CTL_V_INTR_MASKING
+                | SVM_INT_CTL_V_IRQ
+                | SVM_INT_CTL_V_INTR_PRIO_MASK
+                | SVM_INT_CTL_V_IGN_TPR
+                | cr8
         } else {
-            img.control
-                .int_control
-                .set(SVM_INT_CTL_V_INTR_MASKING | cr8);
-            img.control.set_intercept(SvmIntercept::Vintr, false);
+            SVM_INT_CTL_V_INTR_MASKING | cr8
+        };
+        if img.control.int_control.get() != desired_int_ctl {
+            img.control.int_control.set(desired_int_ctl);
+            self.tlb.clean_bits.remove(VmcbCleanBits::TPR);
+        }
+        if img.control.intercepts(SvmIntercept::Vintr) != want_vintr {
+            img.control.set_intercept(SvmIntercept::Vintr, want_vintr);
+            self.tlb.clean_bits.remove(VmcbCleanBits::INTERCEPTS);
         }
 
         Ok((excp, inject_irq))
@@ -462,16 +557,21 @@ impl Cpu {
 
     fn rollback_unentered_events(&mut self, queued_excp: Option<SvmException>) {
         let cr8 = (self.state.sregs.cr8 as u32) & 0xf;
+        let base_int_ctl = SVM_INT_CTL_V_INTR_MASKING | cr8;
         if let Some(svm) = self.cpu.svm_controls_mut() {
             let img = svm.image_mut();
             img.control.event_inj.set(0);
             img.control.event_inj_err.set(0);
             img.control.next_rip.set(0);
             img.control.insn_len.set(0);
-            img.control
-                .int_control
-                .set(SVM_INT_CTL_V_INTR_MASKING | cr8);
-            img.control.set_intercept(SvmIntercept::Vintr, false);
+            if img.control.int_control.get() != base_int_ctl {
+                img.control.int_control.set(base_int_ctl);
+                self.tlb.clean_bits.remove(VmcbCleanBits::TPR);
+            }
+            if img.control.intercepts(SvmIntercept::Vintr) {
+                img.control.set_intercept(SvmIntercept::Vintr, false);
+                self.tlb.clean_bits.remove(VmcbCleanBits::INTERCEPTS);
+            }
         }
         if queued_excp.is_some() {
             self.pending_exception = queued_excp;
@@ -510,6 +610,7 @@ impl Cpu {
 
     fn finish_event_delivery(&mut self, attempted_irq: Option<u8>) -> StarryResult {
         let cr8 = (self.state.sregs.cr8 as u32) & 0xf;
+        let base_int_ctl = SVM_INT_CTL_V_INTR_MASKING | cr8;
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
         let img = svm.image_mut();
         let exit_int = img.control.exit_int_info.get();
@@ -518,10 +619,14 @@ impl Cpu {
         img.control.exit_int_info_err.set(0);
         img.control.event_inj.set(0);
         img.control.event_inj_err.set(0);
-        img.control
-            .int_control
-            .set(SVM_INT_CTL_V_INTR_MASKING | cr8);
-        img.control.set_intercept(SvmIntercept::Vintr, false);
+        if img.control.int_control.get() != base_int_ctl {
+            img.control.int_control.set(base_int_ctl);
+            self.tlb.clean_bits.remove(VmcbCleanBits::TPR);
+        }
+        if img.control.intercepts(SvmIntercept::Vintr) {
+            img.control.set_intercept(SvmIntercept::Vintr, false);
+            self.tlb.clean_bits.remove(VmcbCleanBits::INTERCEPTS);
+        }
 
         let (excp, delivered) = recover_interrupted_delivery(exit_int, exit_err, attempted_irq);
         if excp.is_some() {
@@ -555,9 +660,11 @@ impl Cpu {
             let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
             let img = svm.image_mut();
             img.state.rip.set(next_rip);
-            img.control
-                .int_state
-                .set(img.control.int_state.get() & !SVM_INT_STATE_SHADOW);
+            let bits = img.control.int_state.get();
+            if bits & SVM_INT_STATE_SHADOW != 0 {
+                img.control.int_state.set(bits & !SVM_INT_STATE_SHADOW);
+                self.tlb.clean_bits.remove(VmcbCleanBits::TPR);
+            }
         }
         Ok(classified)
     }
@@ -1028,12 +1135,14 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
 
 #[cfg(all(test, axtest))]
 mod tests {
+    use ax_cpu::virtualization::VmcbTlbControl;
     use ax_memory_addr::VirtAddr;
     use ax_mm::paging::MappingFlags as UserFlags;
     use ax_plat::mem::phys_to_virt;
+    use ax_std::os::arceos::task as scheduler;
     use kvm_uapi::KvmCpuidEntry2;
 
-    use super::*;
+    use super::{super::svm_tlb::VMCB_TRACKED_CLEAN, *};
     use crate::{
         MmHandle,
         mm::{AddrSpace, MappingOperation},
@@ -1044,20 +1153,16 @@ mod tests {
         },
     };
 
+    struct RestoreAffinity(scheduler::sched::CpuSet);
+
+    impl Drop for RestoreAffinity {
+        fn drop(&mut self) {
+            scheduler::thread::current::set_current_thread_affinity(self.0.clone()).unwrap();
+        }
+    }
+
     #[axtest::axtest]
     fn svm_validation_asid_and_event_recovery_contracts() {
-        let asids = AsidAllocator::new();
-        assert_eq!(
-            [
-                asids.allocate(3),
-                asids.allocate(3),
-                asids.allocate(3),
-                asids.allocate(3),
-                asids.allocate(3),
-            ],
-            [1, 2, 3, 1, 2]
-        );
-
         let reset = state::reset();
         validate_sregs_with_cr4(&reset, CR4_32BIT_MASK).unwrap();
 
@@ -1187,6 +1292,22 @@ mod tests {
     }
 
     fn verify_live_svm_machine_roundtrip() {
+        let current = scheduler::thread::current::current_thread_id().unwrap();
+        let _restore = RestoreAffinity(
+            scheduler::thread::ThreadHandle::lookup(current)
+                .unwrap()
+                .affinity()
+                .unwrap(),
+        );
+        let mut pinned_mask = scheduler::sched::CpuSet::empty(ax_percpu::cpu_num());
+        assert!(pinned_mask.insert(scheduler::sched::CpuId::new(ax_percpu::this_cpu_id() as u32)));
+        scheduler::thread::current::set_current_thread_affinity(pinned_mask).unwrap();
+        let expected_steady_clean = if ensure_local_svm_caps().unwrap().vmcb_clean {
+            VMCB_TRACKED_CLEAN
+        } else {
+            VmcbCleanBits::empty()
+        };
+
         let user = VirtAddr::from_usize(0x7310_0000);
         let mut mm = AddrSpace::new_empty(user, 2 * PAGE).unwrap();
         for (addr, label) in [(user, "[svm-live-ram]"), (user + PAGE, "[svm-live-stack]")] {
@@ -1286,8 +1407,9 @@ mod tests {
             assert!(ctrl.intercepts(SvmIntercept::Tlbsync));
         }
 
-        // Verify pre-entry `cpu.run()` error rolls back queued exceptions and
-        // clears `VMCB.control.event_inj` while keeping IRQ injection blocked.
+        // Verify pre-entry `cpu.run()` error rolls back queued exceptions,
+        // marks TLB flush pending, and clears `VMCB.control.event_inj` while
+        // keeping IRQ injection blocked.
         svm_cpu.pending_exception = Some(SvmException::general_protection());
         assert!(matches!(
             svm_cpu.enter(PhysAddr::from_usize(0), None, false),
@@ -1297,6 +1419,8 @@ mod tests {
             svm_cpu.pending_exception,
             Some(SvmException::general_protection())
         );
+        assert!(svm_cpu.tlb.tlb_flush_pending);
+        assert_eq!(svm_cpu.tlb.clean_bits, VmcbCleanBits::empty());
         assert_eq!(
             svm_cpu
                 .cpu
@@ -1367,18 +1491,37 @@ mod tests {
             panic!("SVM guest made no progress across 64 exits");
         };
 
-        match next_exit(&mut session, &mut vcpu) {
-            Exit::PortIoWrite { exit, next_rip } => {
-                assert_eq!(exit.port.number(), 0xe9);
-                assert_eq!(exit.data & 0xff, 0x5a);
-                vcpu.state().complete_instruction(next_rip);
+        let mut saw_initial_flush = false;
+        for _ in 0..64 {
+            let step = session.step(&mut vcpu, false).unwrap();
+            if let X86Vcpu::Svm(ref svm_cpu) = vcpu
+                && !saw_initial_flush
+                && svm_cpu.tlb.last_npt.is_some()
+            {
+                assert_ne!(svm_cpu.tlb.last_tlb_control, VmcbTlbControl::DoNothing);
+                assert_eq!(svm_cpu.tlb.last_clean_bits, VmcbCleanBits::empty());
+                saw_initial_flush = true;
             }
-            other => panic!("expected PortIoWrite, got {other:?}"),
+            match step {
+                Exit::Interrupt | Exit::Nothing => continue,
+                Exit::PortIoWrite { exit, next_rip } => {
+                    assert!(saw_initial_flush);
+                    assert_eq!(exit.port.number(), 0xe9);
+                    assert_eq!(exit.data & 0xff, 0x5a);
+                    vcpu.state().complete_instruction(next_rip);
+                    break;
+                }
+                other => panic!("expected PortIoWrite, got {other:?}"),
+            }
         }
         match next_exit(&mut session, &mut vcpu) {
             Exit::PortIoRead { exit, next_rip } => {
                 assert_eq!(exit.port.number(), 0xe9);
                 assert_eq!(exit.width, AccessWidth::Byte);
+                if let X86Vcpu::Svm(ref svm_cpu) = vcpu {
+                    assert_eq!(svm_cpu.tlb.last_tlb_control, VmcbTlbControl::DoNothing);
+                    assert_eq!(svm_cpu.tlb.last_clean_bits, expected_steady_clean);
+                }
                 // `IN` trapped before retiring under `STI`'s 1-instruction
                 // shadow; a raw register write keeps the shadow active, while
                 // `State::complete_instruction` lifts it before reentry.
@@ -1404,6 +1547,10 @@ mod tests {
             }
             other => panic!("expected stack NestedPageFault during INT 0x21, got {other:?}"),
         }
+        let pre_update_epoch = match vcpu {
+            X86Vcpu::Svm(ref svm_cpu) => svm_cpu.tlb.last_npt.unwrap().retired_epoch,
+            _ => unreachable!(),
+        };
         drop(session);
         machine
             .update(
@@ -1421,16 +1568,40 @@ mod tests {
             )
             .unwrap();
         let mut session = machine.begin(&pin).unwrap();
-        match next_exit(&mut session, &mut vcpu) {
-            Exit::PortIoWrite { exit, next_rip } => {
-                assert_eq!(exit.port.number(), 0xe9);
-                assert_eq!(exit.data & 0xff, 0x77);
-                vcpu.state().complete_instruction(next_rip);
+        let mut saw_post_update_flush = false;
+        for _ in 0..64 {
+            let step = session.step(&mut vcpu, false).unwrap();
+            if let X86Vcpu::Svm(ref svm_cpu) = vcpu
+                && !saw_post_update_flush
+                && svm_cpu
+                    .tlb
+                    .last_npt
+                    .is_some_and(|s| s.retired_epoch > pre_update_epoch)
+            {
+                assert_ne!(svm_cpu.tlb.last_tlb_control, VmcbTlbControl::DoNothing);
+                assert!(!svm_cpu.tlb.last_clean_bits.contains(VmcbCleanBits::NP));
+                saw_post_update_flush = true;
             }
-            other => panic!("expected PortIoWrite from recovered INT 0x21 handler, got {other:?}"),
+            match step {
+                Exit::Interrupt | Exit::Nothing => continue,
+                Exit::PortIoWrite { exit, next_rip } => {
+                    assert!(saw_post_update_flush);
+                    assert_eq!(exit.port.number(), 0xe9);
+                    assert_eq!(exit.data & 0xff, 0x77);
+                    vcpu.state().complete_instruction(next_rip);
+                    break;
+                }
+                other => {
+                    panic!("expected PortIoWrite from recovered INT 0x21 handler, got {other:?}")
+                }
+            }
         }
         match next_exit(&mut session, &mut vcpu) {
             Exit::Halt => {
+                if let X86Vcpu::Svm(ref svm_cpu) = vcpu {
+                    assert_eq!(svm_cpu.tlb.last_tlb_control, VmcbTlbControl::DoNothing);
+                    assert_eq!(svm_cpu.tlb.last_clean_bits, expected_steady_clean);
+                }
                 assert_eq!(vcpu.state().regs.rax, 7);
                 assert_eq!(vcpu.state().regs.rip, ENTRY_IP + CODE.len() as u64);
                 assert!(machine.ready(vcpu.state()));
@@ -1461,27 +1632,41 @@ mod tests {
     }
 
     fn verify_svm_admission_and_exit_atomicity() {
-        // Admission requires unlocked SVM, `EBX >= 2`, `NP`, and `NRIPS`.
+        const REQUIRED_EDX: u32 = (1 << 0) | (1 << 3);
+        const OPTIONAL_EDX: u32 = (1 << 5) | (1 << 6);
+        // Admission requires unlocked SVM, `EBX >= 2`, `NP` (`EDX[0]`), and
+        // `NRIPS` (`EDX[3]`); optional `VmcbClean` (`EDX[5]`) and
+        // `FlushByAsid` (`EDX[6]`) come from `SvmFeatures::decode`.
         assert_eq!(
-            decode_svm_caps(CPUID_SVM_REV, 8, SVM_REQUIRED_FEATURES, 0),
-            Some(SvmCaps { max_guest_asid: 7 })
+            decode_svm_caps(CPUID_SVM_REV, 8, REQUIRED_EDX, 0),
+            Some(SvmFeatures {
+                max_guest_asid: 7,
+                nested_paging: true,
+                nrip_save: true,
+                vmcb_clean: false,
+                flush_by_asid: false,
+            })
         );
         assert_eq!(
-            decode_svm_caps(CPUID_SVM_REV, 8, SVM_FEAT_NP, 0),
+            decode_svm_caps(CPUID_SVM_REV, 8, REQUIRED_EDX | OPTIONAL_EDX, 0),
+            Some(SvmFeatures {
+                max_guest_asid: 7,
+                nested_paging: true,
+                nrip_save: true,
+                vmcb_clean: true,
+                flush_by_asid: true,
+            })
+        );
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV, 8, 1 << 0, 0),
             None,
             "hosts without NRIPS (e.g. QEMU TCG -cpu max) must be rejected at admission"
         );
-        assert_eq!(decode_svm_caps(CPUID_SVM_REV, 8, SVM_FEAT_NRIPS, 0), None);
+        assert_eq!(decode_svm_caps(CPUID_SVM_REV, 8, 1 << 3, 0), None);
+        assert_eq!(decode_svm_caps(CPUID_SVM_REV - 1, 8, REQUIRED_EDX, 0), None);
+        assert_eq!(decode_svm_caps(CPUID_SVM_REV, 1, REQUIRED_EDX, 0), None);
         assert_eq!(
-            decode_svm_caps(CPUID_SVM_REV - 1, 8, SVM_REQUIRED_FEATURES, 0),
-            None
-        );
-        assert_eq!(
-            decode_svm_caps(CPUID_SVM_REV, 1, SVM_REQUIRED_FEATURES, 0),
-            None
-        );
-        assert_eq!(
-            decode_svm_caps(CPUID_SVM_REV, 8, SVM_REQUIRED_FEATURES, VM_CR_SVMDIS),
+            decode_svm_caps(CPUID_SVM_REV, 8, REQUIRED_EDX, VM_CR_SVMDIS),
             None
         );
 

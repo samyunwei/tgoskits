@@ -8,6 +8,7 @@ mod npt;
 mod pages;
 mod state;
 mod svm;
+mod svm_tlb;
 mod vmx;
 
 use alloc::sync::Arc;
