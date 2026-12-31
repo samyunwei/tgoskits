@@ -505,6 +505,37 @@ pub fn run() {
             .unwrap()
             .write(VmcsControl64::EPTP, pointer.bits())
             .unwrap();
+        // Exercise the hardware `VMfailValid` assembly fallthrough after
+        // `XSTATE_ENTER` has switched `XCR0` to a narrower guest mask: host FP
+        // banks and `XCR0` must still return intact via `XSTATE_EXIT`.
+        let saved_guest_xcr0 = guest.extended_state().xcr0();
+        if avx {
+            guest.extended_state_mut().set_xcr0(0x3).unwrap();
+        }
+        guest
+            .vmx_controls_mut()
+            .unwrap()
+            .write(VmcsControl64::MSR_BITMAPS_ADDR, msr_address | 1)
+            .unwrap();
+        let host_fp = super::fp::HostFp::begin(avx);
+        assert_eq!(
+            guest.run().unwrap_err(),
+            ax_cpu::virtualization::RunError::VmxEntry(
+                ax_cpu::virtualization::VmxEntryFailure::Valid
+            )
+        );
+        host_fp.finish();
+        guest
+            .vmx_controls_mut()
+            .unwrap()
+            .write(VmcsControl64::MSR_BITMAPS_ADDR, msr_address)
+            .unwrap();
+        if avx {
+            guest
+                .extended_state_mut()
+                .set_xcr0(saved_guest_xcr0)
+                .unwrap();
+        }
         // Repeated VMCALL at the same RIP measures the complete public entry
         // transaction without changing mappings. Keep every lease and the CPU
         // pin alive; the guest's IF remains clear and it accesses no new memory.

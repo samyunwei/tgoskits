@@ -65,9 +65,11 @@ impl SvmEntryContext {
         unsafe extern "C" {
             fn __ax_cpu_svm_enter(context: *mut SvmEntryContext, guest: u64);
         }
-        self.xstate = xstate.switch();
-        // SAFETY: the caller retains the valid hardware control pages and the
-        // exclusive context borrow spans the complete no-Rust entry/exit window.
+        // SAFETY: the caller pins the layout-verified CPU with IRQs disabled
+        // and retains the valid hardware control pages across the entry window.
+        self.xstate = unsafe { xstate.prepare_switch() };
+        // SAFETY: the exclusive context borrow spans the complete no-Rust
+        // entry/exit window.
         unsafe { __ax_cpu_svm_enter(self, guest_save_area.as_usize() as u64) };
         self.xstate = core::ptr::null_mut();
     }

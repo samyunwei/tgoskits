@@ -96,8 +96,10 @@ impl VmxEntryContext {
             fn __ax_cpu_vmx_launch(context: *mut VmxEntryContext);
         }
         self.failure_flags = 0;
-        self.xstate = xstate.switch();
-        // SAFETY: the caller retains the exclusive current VMCS and mappings.
+        // SAFETY: the caller pins the layout-verified CPU with IRQs disabled
+        // and retains the exclusive current VMCS and mappings.
+        self.xstate = unsafe { xstate.prepare_switch() };
+        // SAFETY: the context borrow spans the complete entry/exit window.
         unsafe { __ax_cpu_vmx_launch(self) };
         self.xstate = core::ptr::null_mut();
         self.entry_result()
@@ -116,8 +118,10 @@ impl VmxEntryContext {
             fn __ax_cpu_vmx_resume(context: *mut VmxEntryContext);
         }
         self.failure_flags = 0;
-        self.xstate = xstate.switch();
-        // SAFETY: the caller retains the exclusive current VMCS and mappings.
+        // SAFETY: the caller pins the layout-verified CPU with IRQs disabled
+        // and retains the exclusive launched VMCS and mappings.
+        self.xstate = unsafe { xstate.prepare_switch() };
+        // SAFETY: the context borrow spans the complete entry/exit window.
         unsafe { __ax_cpu_vmx_resume(self) };
         self.xstate = core::ptr::null_mut();
         self.entry_result()

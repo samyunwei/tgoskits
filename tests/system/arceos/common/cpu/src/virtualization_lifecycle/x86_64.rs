@@ -1,9 +1,70 @@
 use core::sync::atomic::Ordering;
 
-use ax_cpu::virtualization::{Backend, ControlMemory, PerCpu, VirtualizationError};
+use ax_cpu::virtualization::{Backend, ControlMemory, PerCpu, VirtualizationError, XstateLayout};
 use support::{ControlPages, LIVE_PAGES};
 
 use crate::support;
+
+fn verify_compacted_xstate_repack() {
+    let mut components = [[0u32; 4]; 64];
+    // Component 2 (YMM_Hi128): 256B; 5 (Opmask): 64B; 6 (ZMM_Hi256): 512B (64B-aligned);
+    // 9 (PKRU): 8B. Inserting 5 (64B) below 6 (512B) and 9 (8B) creates both an
+    // overlapping self-shift on component 6 (`576..1088 -> 640..1152`) and an
+    // inter-component boundary shift into component 9's old slot (`1088..1096 -> 1152..1160`),
+    // so forward-order or omitted copying deterministically corrupts the payload.
+    components[2] = [256, 576, 0, 0];
+    components[5] = [64, 1088, 0, 0];
+    components[6] = [512, 1152, 2, 0];
+    components[9] = [8, 2688, 0, 0];
+
+    let old_mask = 0x3 | (1 << 6) | (1 << 9);
+    let new_mask = old_mask | (1 << 5);
+    assert_eq!(
+        XstateLayout::repack_compacted(&mut [0u8; 600], &components, old_mask, new_mask),
+        Err(VirtualizationError::InvalidExtendedState)
+    );
+    assert_eq!(
+        XstateLayout::repack_compacted(&mut [0u8; 1600], &components, new_mask, old_mask),
+        Err(VirtualizationError::InvalidExtendedState)
+    );
+
+    let mut buf = [0u8; 1600];
+    buf[512..520].copy_from_slice(&old_mask.to_le_bytes());
+    buf[520..528].copy_from_slice(&((1u64 << 63) | old_mask).to_le_bytes());
+    for i in 0..512 {
+        buf[576 + i] = ((i * 7 + 3) & 0xff) as u8;
+    }
+    let pkru_bytes = 0x5555_5554_a5a5_5a5au64.to_le_bytes();
+    buf[1088..1096].copy_from_slice(&pkru_bytes);
+
+    XstateLayout::repack_compacted(&mut buf, &components, old_mask, new_mask).unwrap();
+
+    assert_eq!(
+        u64::from_le_bytes(buf[512..520].try_into().unwrap()),
+        old_mask
+    );
+    assert_eq!(
+        u64::from_le_bytes(buf[520..528].try_into().unwrap()),
+        (1u64 << 63) | new_mask
+    );
+    assert_eq!(
+        &buf[576..640],
+        &[0u8; 64],
+        "newly inserted component 5 must be zeroed"
+    );
+    for i in 0..512 {
+        assert_eq!(
+            buf[640 + i],
+            ((i * 7 + 3) & 0xff) as u8,
+            "overlapping component 6 byte {i} corrupted during repack"
+        );
+    }
+    assert_eq!(
+        &buf[1152..1160],
+        &pkru_bytes,
+        "component 9 must relocate before component 6 overwrites 1088..1096"
+    );
+}
 
 unsafe fn read_msr(index: u32) -> u64 {
     let low: u32;
@@ -23,6 +84,7 @@ unsafe fn write_msr(index: u32, value: u64) {
 }
 
 pub fn run() {
+    verify_compacted_xstate_repack();
     let backend = Backend::detect().expect("test requires VMX or SVM");
     assert_eq!(
         backend,

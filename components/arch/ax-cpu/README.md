@@ -106,7 +106,7 @@ LoongArch 的 `GuestContext` 使用同一 `registers::GeneralRegisters`，普通
 
 x86 `Vcpu` 持有 VMCS/VMCB、拦截位图、寄存器镜像及 `GuestXstate`。上层分配并交出 `ControlMemory`，CPU 校验其对齐和范围；`bind/run/unbind` 要求保留同一 CPU 的固定范围，解绑失败时不得释放固定关系。活动 VMCS 被错误丢弃时保留硬件引用的内存，避免释放仍在使用的控制页。
 
-VMX 与 SVM 共用 `entry/xstate.S`。`XstateLayout` 保存本核 CPUID 0xD 布局，按硬件尺寸借用宿主与客户机内存；支持 FXSAVE、XSAVE 和 XSAVES 路径，不使用固定大小的客户机扩展状态数组。进入 Rust 前恢复宿主 FP、CR2、SYSCALL 与 TLS 寄存器。迁核绑定检查布局一致性；AMX、CET、XFD 和 supervisor 扩展状态仍需相应硬件证据。
+VMX 与 SVM 共用 `entry/xstate.S`。`XstateLayout` 保存本核 CPUID 0xD 布局，按硬件尺寸借用宿主与客户机内存；支持 FXSAVE、XSAVE 和 XSAVES 路径，不使用固定大小的客户机扩展状态数组。`GuestXstate` 维护单调递增的活动扩展状态位图，仅在实时寄存器与目标不一致时执行 `XSETBV` 或 `IA32_XSS` 写操作，客户机扩容 `XCR0`/`IA32_XSS` 时在停止态原地重排压缩区以保留休眠分量。进入 Rust 前恢复宿主 FP、CR2、SYSCALL 与 TLS 寄存器。迁核绑定检查布局一致性；AMX、CET、XFD 和 supervisor 扩展状态仍需相应硬件证据。
 
 `ExecutionMode` 从客户机 EFER、CR0 和本后端 CS.L 编码得出；`CrAccessInfo` 保留完整 16 位 LMSW 操作数。`invalidate_ept` 在同一汇编块中执行 INVEPT 并取得失败标志，远端失效与页表回收仍归上层。原 `x86_vcpu` 软件包已经删除，设备、端口、MSR 模拟及客户机内存访问策略位于 AxVM。
 

@@ -316,7 +316,228 @@ pub fn run() {
                 .set(expected_rip + length);
         }
         assert_eq!(guest.registers().rbx, 0x4567);
+        if avx {
+            // Exercise dormant YMM1 preservation across XCR0 shrink (0x7 -> 0x3)
+            // and restore (0x3 -> 0x7).
+            let ymm_out = (code.physical_address().as_usize() as u32 + 192).to_le_bytes();
+            let xstate_prog = [
+                0xc5u8, 0xf5, 0x76, 0xc9, // vpcmpeqd ymm1, ymm1, ymm1
+                0x0f, 0x01, 0xd9, // vmmcall (offset 68)
+                0x0f, 0x01, 0xd9, // vmmcall while XCR0 == 0x3 (offset 71)
+                0x67, 0xc5, 0xfe, 0x7f, 0x0d, ymm_out[0], ymm_out[1], ymm_out[2],
+                ymm_out[3], // vmovdqu [addr32], ymm1 (offset 74..83)
+                0x0f, 0x01, 0xd9, // vmmcall (offset 83)
+            ];
+            core::ptr::copy_nonoverlapping(
+                xstate_prog.as_ptr(),
+                code.virtual_address().as_ptr().add(64),
+                xstate_prog.len(),
+            );
+
+            guest.svm_controls().unwrap().image().state.rip.set(64);
+            let host_fp = fp::HostFp::begin(true);
+            guest.run().unwrap();
+            host_fp.finish();
+            assert_eq!(
+                guest.svm_controls().unwrap().image().exit_info().exit_code,
+                Ok(SvmExitCode::Vmmcall)
+            );
+
+            guest.extended_state_mut().set_xcr0(0x3).unwrap();
+            guest.svm_controls().unwrap().image().state.rip.set(71);
+            let host_fp = fp::HostFp::begin(true);
+            guest.run().unwrap();
+            host_fp.finish();
+            assert_eq!(guest.extended_state().xcr0(), 0x3);
+
+            guest.extended_state_mut().set_xcr0(0x7).unwrap();
+            guest.svm_controls().unwrap().image().state.rip.set(74);
+            let host_fp = fp::HostFp::begin(true);
+            guest.run().unwrap();
+            host_fp.finish();
+            assert_eq!(
+                guest.svm_controls().unwrap().image().exit_info().exit_code,
+                Ok(SvmExitCode::Vmmcall)
+            );
+            assert_eq!(
+                core::slice::from_raw_parts(code.virtual_address().as_ptr().add(192), 32),
+                &[0xff; 32],
+                "dormant YMM1 must survive XCR0 shrink across VMRUN"
+            );
+        }
         guest.unbind().unwrap();
+
+        if avx && (layout.user_features() & (1 << 9) != 0) {
+            // Prove compacted XSAVES reverse-order relocation end-to-end:
+            // start `active_xcr0` at `0x3`, enable high component `PKRU` (bit 9,
+            // compacted offset 576 without YMM), write `0x5555_5554` via WRPKRU,
+            // shrink to `0x3` so PKRU is dormant, then insert 256-byte `YMM`
+            // (bit 2) below PKRU (`0x203 -> 0x207`), which must relocate PKRU
+            // from offset 576 to 832 and zero the vacated YMM_Hi128 range.
+            let saved_host_xcr0 = core::arch::x86_64::_xgetbv(0);
+            core::arch::x86_64::_xsetbv(0, 0x3);
+            let narrow_layout = ax_cpu::virtualization::XstateLayout::current();
+            let narrow_pages = narrow_layout.byte_len().div_ceil(4096);
+            let narrow_xstate = ax_cpu::virtualization::GuestXstate::new(
+                narrow_layout,
+                ControlPages::allocate(narrow_pages),
+                ControlPages::allocate(narrow_pages),
+            )
+            .unwrap();
+            let narrow_mem = SvmControlMemory {
+                guest: ControlPages::new(0),
+                host: ControlPages::new(0),
+                io_permissions: ControlPages::allocate(3),
+                msr_permissions: ControlPages::allocate(2),
+            };
+            let mut repack_guest = ax_cpu::virtualization::Vcpu::new(
+                ax_cpu::virtualization::VcpuControlMemory::Svm(narrow_mem),
+                narrow_xstate,
+            )
+            .unwrap();
+            repack_guest.bind().unwrap();
+            configure_guest(
+                repack_guest.svm_controls_mut().unwrap(),
+                code.physical_address(),
+                true,
+            );
+            {
+                let st = &mut repack_guest.svm_controls_mut().unwrap().image_mut().state;
+                st.cr4.set(st.cr4.get() | (1 << 22)); // CR4.PKE for WRPKRU/RDPKRU
+            }
+
+            let pkru_out_pa = (code.physical_address().as_usize() as u32 + 320).to_le_bytes();
+            let store_ymm0 = fp::store_ymm(true, code.physical_address().as_usize() as u32 + 352);
+            let repack_prog = [
+                0x66u8,
+                0x31,
+                0xc9, // xor ecx, ecx
+                0x66,
+                0x31,
+                0xd2, // xor edx, edx
+                0x66,
+                0xb8,
+                0x54,
+                0x55,
+                0x55,
+                0x55, // mov eax, 0x55555554
+                0x0f,
+                0x01,
+                0xef, // wrpkru
+                0x0f,
+                0x01,
+                0xd9, // vmmcall (offset 271)
+                0x0f,
+                0x01,
+                0xd9, // vmmcall while XCR0 == 0x3 (offset 274)
+                0x66,
+                0x31,
+                0xc9, // xor ecx, ecx (offset 277)
+                0x0f,
+                0x01,
+                0xee, // rdpkru -> eax
+                0x67,
+                0x66,
+                0xa3,
+                pkru_out_pa[0],
+                pkru_out_pa[1],
+                pkru_out_pa[2],
+                pkru_out_pa[3], // mov [pkru_out], eax
+                store_ymm0[0],
+                store_ymm0[1],
+                store_ymm0[2],
+                store_ymm0[3],
+                store_ymm0[4],
+                store_ymm0[5],
+                store_ymm0[6],
+                store_ymm0[7],
+                store_ymm0[8], // vmovdqu [ymm0_out], ymm0
+                0x0f,
+                0x01,
+                0xd9, // vmmcall
+            ];
+            core::ptr::copy_nonoverlapping(
+                repack_prog.as_ptr(),
+                code.virtual_address().as_ptr().add(256),
+                repack_prog.len(),
+            );
+            core::ptr::write_bytes(code.virtual_address().as_ptr().add(320), 0, 64);
+
+            repack_guest.extended_state_mut().set_xcr0(0x203).unwrap();
+            repack_guest
+                .svm_controls()
+                .unwrap()
+                .image()
+                .state
+                .rip
+                .set(256);
+            let host_fp = fp::HostFp::begin(false);
+            repack_guest.run().unwrap();
+            host_fp.finish();
+            assert_eq!(
+                repack_guest
+                    .svm_controls()
+                    .unwrap()
+                    .image()
+                    .exit_info()
+                    .exit_code,
+                Ok(SvmExitCode::Vmmcall)
+            );
+
+            repack_guest.extended_state_mut().set_xcr0(0x3).unwrap();
+            repack_guest
+                .svm_controls()
+                .unwrap()
+                .image()
+                .state
+                .rip
+                .set(274);
+            let host_fp = fp::HostFp::begin(false);
+            repack_guest.run().unwrap();
+            host_fp.finish();
+
+            // Insert 256-byte YMM (bit 2) below dormant PKRU (bit 9), then
+            // restore host XCR0 so `HostFp::begin(true)` fills host YMM0 with 0xff.
+            repack_guest.extended_state_mut().set_xcr0(0x207).unwrap();
+            core::arch::x86_64::_xsetbv(0, saved_host_xcr0);
+
+            repack_guest
+                .svm_controls()
+                .unwrap()
+                .image()
+                .state
+                .rip
+                .set(277);
+            let host_fp = fp::HostFp::begin(true);
+            repack_guest.run().unwrap();
+            host_fp.finish();
+            assert_eq!(
+                repack_guest
+                    .svm_controls()
+                    .unwrap()
+                    .image()
+                    .exit_info()
+                    .exit_code,
+                Ok(SvmExitCode::Vmmcall)
+            );
+            assert_eq!(
+                code.virtual_address()
+                    .as_ptr()
+                    .add(320)
+                    .cast::<u32>()
+                    .read(),
+                0x5555_5554,
+                "dormant PKRU must relocate from compacted offset 576 to 832 when YMM is inserted"
+            );
+            assert_eq!(
+                core::slice::from_raw_parts(code.virtual_address().as_ptr().add(368), 16),
+                &[0u8; 16],
+                "vacated compacted slot must be zeroed for newly enabled YMM0_Hi128"
+            );
+
+            repack_guest.unbind().unwrap();
+            drop(repack_guest);
+        }
         cpu.disable().unwrap();
     }
     drop(
