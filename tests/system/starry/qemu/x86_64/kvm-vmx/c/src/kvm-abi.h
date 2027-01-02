@@ -53,6 +53,7 @@ struct kvm_run {
 };
 
 #define KVM_EXIT_MMIO 6
+#define KVM_EXIT_IRQ_WINDOW_OPEN 7
 #define KVM_CAP_SYNC_REGS 74
 #define KVM_SYNC_X86_REGS 1
 #define KVM_API_VERSION 12

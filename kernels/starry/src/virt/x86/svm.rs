@@ -260,8 +260,8 @@ impl Cpu {
         };
         let local = PerCpu::new(Pages::new(1)?).map_err(device_error)?;
         let guest_asid = GLOBAL_ASIDS.allocate(caps.max_guest_asid);
-        let sregs = state::reset();
-        configure_initial_vmcb(&mut cpu, guest_asid, &sregs)?;
+        let mut sregs = state::reset();
+        configure_initial_vmcb(&mut cpu, guest_asid, &mut sregs)?;
 
         Ok(Self {
             cpu,
@@ -284,16 +284,10 @@ impl Cpu {
         })
     }
 
-    pub(super) fn set_sregs(&mut self, sregs: Sregs) -> StarryResult {
+    pub(super) fn set_sregs(&mut self, mut sregs: Sregs) -> StarryResult {
         validate_sregs(&sregs)?;
-        // `CR0.ET` is hardwired to 1 on every SVM-capable processor; store the
-        // value the guest will observe so `KVM_GET_SREGS` matches it.
-        let sregs = Sregs {
-            cr0: sregs.cr0 | CR0_ET,
-            ..sregs
-        };
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
-        write_sregs_to_vmcb(&sregs, self.state.regs.rflags, svm.image_mut());
+        apply_sregs_to_vmcb(&mut sregs, svm.image_mut());
         self.state.sregs = sregs;
         Ok(())
     }
@@ -345,7 +339,8 @@ impl Cpu {
         self.read_state_after_exit(exit.guest_rip)?;
         self.finish_event_delivery(attempted_irq)?;
 
-        let result = self.classify_exit(exit, pending);
+        let remaining_pending = pending.filter(|_| !self.state.delivered);
+        let result = self.classify_exit(exit, remaining_pending);
         self.sync_stopped_blocking();
         result
     }
@@ -387,75 +382,16 @@ impl Cpu {
     ) -> StarryResult<(Option<SvmException>, Option<u8>)> {
         self.sync_stopped_blocking();
         let excp = self.pending_exception.take();
-        let protected = self.state.sregs.cr0 & CR0_PE != 0;
-
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
-        let img = svm.image_mut();
-
-        img.control.nested_cr3.set(root.as_usize() as u64);
-        img.control
-            .nested_ctl
-            .set(VmcbNestedControl::NP_ENABLE.bits());
-        img.control.guest_asid.set(self.guest_asid);
-        img.control.tsc_offset.set(self.state.model.tsc_offset);
-        // AMD64 APM Vol. 2 §15.10.2 leaves `next_rip` unmodified on `#VMEXIT`s
-        // that do not record a sequential target; zeroing it before `VMRUN`
-        // guarantees non-zero `exit.guest_next_rip` came from this exit.
-        img.control.next_rip.set(0);
-        img.control.insn_len.set(0);
-
-        img.state.g_pat.set(self.state.model.pat);
-        img.state.sysenter_cs.set(self.state.model.sysenter[0]);
-        img.state.sysenter_esp.set(self.state.model.sysenter[1]);
-        img.state.sysenter_eip.set(self.state.model.sysenter[2]);
-        img.state.efer.set(EFER_SVME);
-        img.state.cpl.set(effective_cpl(
-            self.state.sregs.cr0,
-            self.state.regs.rflags,
-            self.state.sregs.ss.dpl,
-        ));
-
-        // I/O can complete while the VMCB is unbound. Reconcile any cleared
-        // instruction shadow before deciding whether to inject an IRQ.
-        if !self.state.interrupt_shadow {
-            let bits = img.control.int_state.get();
-            if bits & SVM_INT_STATE_SHADOW != 0 {
-                img.control.int_state.set(bits & !SVM_INT_STATE_SHADOW);
-            }
-        }
-        let shadow = self.state.interrupt_shadow
-            || (img.control.int_state.get() & SVM_INT_STATE_SHADOW != 0);
-        let inject_irq = if self.state.interrupts_enabled() && !shadow && excp.is_none() {
-            pending
-        } else {
-            None
-        };
-
-        let (event_inj, event_err) = encode_event_inj(excp, inject_irq, protected);
-        img.control.event_inj.set(event_inj);
-        img.control.event_inj_err.set(event_err);
-
-        let cr8 = (self.state.sregs.cr8 as u32) & 0xf;
-        let waiting_irq = pending.is_some() && inject_irq.is_none();
-        if event_inj == 0 && (waiting_irq || window) {
-            // Virtual-IRQ injection with `V_IGN_TPR` and priority `0xf` forces
-            // `#VMEXIT(VINTR)` once `RFLAGS.IF == 1` and any interrupt shadow
-            // clears, without delivering a dummy vector.
-            img.control.int_control.set(
-                SVM_INT_CTL_V_INTR_MASKING
-                    | SVM_INT_CTL_V_IRQ
-                    | SVM_INT_CTL_V_INTR_PRIO_MASK
-                    | SVM_INT_CTL_V_IGN_TPR
-                    | cr8,
-            );
-            img.control.set_intercept(SvmIntercept::Vintr, true);
-        } else {
-            img.control
-                .int_control
-                .set(SVM_INT_CTL_V_INTR_MASKING | cr8);
-            img.control.set_intercept(SvmIntercept::Vintr, false);
-        }
-
+        let inject_irq = prepare_vmcb_image_for_entry(
+            svm.image_mut(),
+            &self.state,
+            self.guest_asid,
+            root,
+            excp,
+            pending,
+            window,
+        );
         Ok((excp, inject_irq))
     }
 
@@ -881,13 +817,22 @@ fn write_segment(seg: Segment, dst: &mut VmcbSegment) {
     dst.attr.set(vmcb_attr(seg));
 }
 
-/// Reads a VMCB segment with KVM semantics.
+#[derive(Clone, Copy)]
+enum SegmentKind {
+    CodeOrLdt,
+    Data,
+    Stack { cpl: u8 },
+    Task,
+}
+
+/// Reads a VMCB segment with KVM semantics (Linux v6.12 `svm_get_segment`).
 ///
-/// The SVM specification does not require the processor to observe `attr.G`,
-/// and some AMD processors and nested hypervisors drop it. Like Linux v6.12
-/// `svm_get_segment`, synthesize G from the effective limit so a flat 4 GiB
-/// segment is never reported with byte granularity.
-fn read_segment(src: &VmcbSegment) -> Segment {
+/// Synthesizes `G` from `limit > 0xfffff` (some AMD processors and nested
+/// hypervisors drop `attr.G`), sets the accessed bit on usable data segments
+/// and the busy bit on `TR`, reports `VMCB.state.cpl` in `SS.DPL` while
+/// clearing stale `DB` on an unusable `SS`, and preserves `CS`/`LDTR` segment
+/// types verbatim.
+fn read_segment(src: &VmcbSegment, kind: SegmentKind) -> Segment {
     let mut segment = from_vmcb_segment(
         src.selector.get(),
         src.base.get(),
@@ -895,24 +840,112 @@ fn read_segment(src: &VmcbSegment) -> Segment {
         src.attr.get(),
     );
     segment.g = u8::from(segment.limit > 0x000f_ffff);
+    match kind {
+        SegmentKind::CodeOrLdt => {}
+        SegmentKind::Data => {
+            if segment.unusable == 0 {
+                segment.segment_type |= 0x1;
+            }
+        }
+        SegmentKind::Stack { cpl } => {
+            if segment.unusable != 0 {
+                segment.db = 0;
+            }
+            segment.dpl = cpl & 3;
+        }
+        SegmentKind::Task => {
+            segment.segment_type |= 0x2;
+        }
+    }
     segment
 }
 
-/// Reads `SS` with KVM semantics: `VMRUN` and `#VMEXIT` carry the privilege
-/// level in `VMCB.state.cpl` rather than `SS.attr.DPL`, so `SS.DPL` reports it
-/// (Linux v6.12 `svm_get_segment`/`svm_set_segment` symmetry) and the
-/// next entry's [`effective_cpl`] never reuses a stale attribute. AMD may leave
-/// `DB` set on an unusable `SS`; clear it as Linux v6.12 `svm_get_segment` does.
-fn read_stack_segment(vmcb: &VmcbImage) -> Segment {
-    let mut ss = read_segment(&vmcb.state.ss);
-    ss.dpl = vmcb.state.cpl.get() & 3;
-    if ss.unusable != 0 {
-        ss.db = 0;
-    }
-    ss
+fn apply_sregs_to_vmcb(sregs: &mut Sregs, vmcb: &mut VmcbImage) {
+    write_sregs_to_vmcb(sregs, vmcb);
+    read_sregs_from_vmcb(vmcb, sregs);
 }
 
-fn write_sregs_to_vmcb(sregs: &Sregs, rflags: u64, vmcb: &mut VmcbImage) {
+fn prepare_vmcb_image_for_entry(
+    img: &mut VmcbImage,
+    state: &State,
+    guest_asid: u32,
+    root: PhysAddr,
+    excp: Option<SvmException>,
+    pending: Option<u8>,
+    window: bool,
+) -> Option<u8> {
+    let protected = state.sregs.cr0 & CR0_PE != 0;
+
+    img.control.nested_cr3.set(root.as_usize() as u64);
+    img.control
+        .nested_ctl
+        .set(VmcbNestedControl::NP_ENABLE.bits());
+    img.control.guest_asid.set(guest_asid);
+    img.control.tsc_offset.set(state.model.tsc_offset);
+    // AMD64 APM Vol. 2 §15.10.2 leaves `next_rip` unmodified on `#VMEXIT`s
+    // that do not record a sequential target; zeroing it before `VMRUN`
+    // guarantees non-zero `exit.guest_next_rip` came from this exit.
+    img.control.next_rip.set(0);
+    img.control.insn_len.set(0);
+
+    img.state.g_pat.set(state.model.pat);
+    img.state.sysenter_cs.set(state.model.sysenter[0]);
+    img.state.sysenter_esp.set(state.model.sysenter[1]);
+    img.state.sysenter_eip.set(state.model.sysenter[2]);
+    img.state.efer.set(EFER_SVME);
+    img.state.cpl.set(effective_cpl(
+        state.sregs.cr0,
+        state.regs.rflags,
+        state.sregs.ss.dpl,
+    ));
+
+    // I/O can complete while the VMCB is unbound. Reconcile any cleared
+    // instruction shadow before deciding whether to inject an IRQ.
+    if !state.interrupt_shadow {
+        let bits = img.control.int_state.get();
+        if bits & SVM_INT_STATE_SHADOW != 0 {
+            img.control.int_state.set(bits & !SVM_INT_STATE_SHADOW);
+        }
+    }
+    let shadow =
+        state.interrupt_shadow || (img.control.int_state.get() & SVM_INT_STATE_SHADOW != 0);
+    let inject_irq = if state.interrupts_enabled() && !shadow && excp.is_none() {
+        pending
+    } else {
+        None
+    };
+
+    let (event_inj, event_err) = encode_event_inj(excp, inject_irq, protected);
+    img.control.event_inj.set(event_inj);
+    img.control.event_inj_err.set(event_err);
+
+    let cr8 = (state.sregs.cr8 as u32) & 0xf;
+    let waiting_irq = pending.is_some() && inject_irq.is_none();
+    if waiting_irq || window {
+        // Arm `V_IRQ` + `VINTR` independently of `EVENTINJ` (Linux v6.12
+        // `vcpu_enter_guest` + `svm_enable_irq_window`): AMD hardware delivers
+        // a synchronous `EVENTINJ` exception first and evaluates `VINTR` at
+        // the first subsequent instruction boundary where `RFLAGS.IF == 1` and
+        // any interrupt shadow has cleared.
+        img.control.int_control.set(
+            SVM_INT_CTL_V_INTR_MASKING
+                | SVM_INT_CTL_V_IRQ
+                | SVM_INT_CTL_V_INTR_PRIO_MASK
+                | SVM_INT_CTL_V_IGN_TPR
+                | cr8,
+        );
+        img.control.set_intercept(SvmIntercept::Vintr, true);
+    } else {
+        img.control
+            .int_control
+            .set(SVM_INT_CTL_V_INTR_MASKING | cr8);
+        img.control.set_intercept(SvmIntercept::Vintr, false);
+    }
+
+    inject_irq
+}
+
+fn write_sregs_to_vmcb(sregs: &Sregs, vmcb: &mut VmcbImage) {
     let st = &mut vmcb.state;
     write_segment(sregs.cs, &mut st.cs);
     write_segment(sregs.ds, &mut st.ds);
@@ -936,7 +969,10 @@ fn write_sregs_to_vmcb(sregs: &Sregs, rflags: u64, vmcb: &mut VmcbImage) {
     st.cr3.set(sregs.cr3);
     st.cr4.set(sregs.cr4);
     st.efer.set(EFER_SVME);
-    st.cpl.set(effective_cpl(sregs.cr0, rflags, sregs.ss.dpl));
+    // Symmetric with `svm_set_segment` / `svm_get_segment`: store `SS.DPL`
+    // directly so `KVM_SET_SREGS` stays independent of stale `RFLAGS.VM`, while
+    // `prepare_vmcb_image_for_entry` computes `effective_cpl` before `VMRUN`.
+    st.cpl.set(sregs.ss.dpl & 3);
 
     let int_ctl = (vmcb.control.int_control.get() & !0xf) | ((sregs.cr8 as u32) & 0xf);
     vmcb.control.int_control.set(int_ctl);
@@ -944,14 +980,14 @@ fn write_sregs_to_vmcb(sregs: &Sregs, rflags: u64, vmcb: &mut VmcbImage) {
 
 fn read_sregs_from_vmcb(vmcb: &VmcbImage, sregs: &mut Sregs) {
     let st = &vmcb.state;
-    sregs.cs = read_segment(&st.cs);
-    sregs.ds = read_segment(&st.ds);
-    sregs.es = read_segment(&st.es);
-    sregs.fs = read_segment(&st.fs);
-    sregs.gs = read_segment(&st.gs);
-    sregs.ss = read_stack_segment(vmcb);
-    sregs.tr = read_segment(&st.tr);
-    sregs.ldt = read_segment(&st.ldtr);
+    sregs.cs = read_segment(&st.cs, SegmentKind::CodeOrLdt);
+    sregs.ds = read_segment(&st.ds, SegmentKind::Data);
+    sregs.es = read_segment(&st.es, SegmentKind::Data);
+    sregs.fs = read_segment(&st.fs, SegmentKind::Data);
+    sregs.gs = read_segment(&st.gs, SegmentKind::Data);
+    sregs.ss = read_segment(&st.ss, SegmentKind::Stack { cpl: st.cpl.get() });
+    sregs.tr = read_segment(&st.tr, SegmentKind::Task);
+    sregs.ldt = read_segment(&st.ldtr, SegmentKind::CodeOrLdt);
     sregs.gdt = Table {
         base: st.gdtr.base.get(),
         limit: st.gdtr.limit.get() as u16,
@@ -970,7 +1006,11 @@ fn read_sregs_from_vmcb(vmcb: &VmcbImage, sregs: &mut Sregs) {
     sregs.efer = st.efer.get() & !EFER_SVME;
 }
 
-fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs) -> StarryResult {
+fn configure_initial_vmcb(
+    cpu: &mut Vcpu<Pages>,
+    guest_asid: u32,
+    sregs: &mut Sregs,
+) -> StarryResult {
     let svm = cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
     // Intercept all ports and MSRs so no guest MSR write or hardware port
     // access bypasses the virtual CPU model.
@@ -1040,7 +1080,7 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
         img.control.set_intercept(intercept, true);
     }
 
-    write_sregs_to_vmcb(sregs, RFLAGS_RESERVED_ONE, img);
+    apply_sregs_to_vmcb(sregs, img);
     img.state.dr6.set(RESET_DR6);
     img.state.dr7.set(RESET_DR7);
     img.state.rflags.set(RFLAGS_RESERVED_ONE);
@@ -1244,6 +1284,18 @@ mod tests {
         // write clearing CD/NW, re-entry, a guest PE switch, and a userspace
         // write restoring CD/NW.
         const CR0_PROBE_IP: u64 = 0x0340;
+        const GP_WIN_TRIGGER_IP: u64 = 0x0370;
+        const GP_WIN_HANDLER_IP: u16 = 0x0380;
+        const GP_WIN_TRIGGER: &[u8] = &[
+            0x66, 0xb9, 0xff, 0xff, 0xff, 0xff, // mov ecx, 0xffffffff
+            0x0f, 0x32, // rdmsr -> #GP
+        ];
+        const GP_WIN_HANDLER: &[u8] = &[
+            0xfb, // sti
+            0x90, // nop
+            0xe6, 0xe9, // out 0xe9, al (at 0x0382)
+            0xf4, // hlt
+        ];
         const CR0_PROBE: &[u8] = &[
             0x0f, 0x20, 0xc0, // mov eax, cr0
             0xf4, // hlt
@@ -1288,6 +1340,8 @@ mod tests {
             let base = phys_to_virt(host_pa).as_mut_ptr();
             let ivt_21 = HANDLER_IP.to_le_bytes();
             core::ptr::copy_nonoverlapping(ivt_21.as_ptr(), base.add(0x21 * 4), 2);
+            let ivt_gp = GP_WIN_HANDLER_IP.to_le_bytes();
+            core::ptr::copy_nonoverlapping(ivt_gp.as_ptr(), base.add(13 * 4), 2);
             core::ptr::copy_nonoverlapping(CODE.as_ptr(), base.add(ENTRY_IP as usize), CODE.len());
             core::ptr::copy_nonoverlapping(
                 HANDLER.as_ptr(),
@@ -1303,6 +1357,16 @@ mod tests {
                 CR0_PROBE.as_ptr(),
                 base.add(CR0_PROBE_IP as usize),
                 CR0_PROBE.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                GP_WIN_TRIGGER.as_ptr(),
+                base.add(GP_WIN_TRIGGER_IP as usize),
+                GP_WIN_TRIGGER.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                GP_WIN_HANDLER.as_ptr(),
+                base.add(usize::from(GP_WIN_HANDLER_IP)),
+                GP_WIN_HANDLER.len(),
             );
         }
 
@@ -1387,6 +1451,45 @@ mod tests {
         let mut sregs = state::reset();
         sregs.cs.selector = 0;
         sregs.cs.base = 0;
+        // Verify `SET_SREGS -> GET_SREGS` without an intervening `RUN`
+        // normalizes segments and preserves software fields such as `apic_base`.
+        let mut norm_probe = sregs;
+        norm_probe.ss.present = 0;
+        norm_probe.ss.unusable = 1;
+        norm_probe.ss.db = 1;
+        norm_probe.ldt.present = 0;
+        norm_probe.ldt.unusable = 1;
+        norm_probe.ldt.segment_type = 2;
+        norm_probe.ldt.s = 0;
+        norm_probe.ds.limit = 0xffff_ffff;
+        norm_probe.ds.g = 0;
+        norm_probe.ds.segment_type = 2;
+        norm_probe.es.present = 0;
+        norm_probe.es.unusable = 1;
+        norm_probe.es.segment_type = 2;
+        norm_probe.tr.segment_type = 9;
+        norm_probe.apic_base = 0xfee0_0800;
+        vcpu.set_sregs(norm_probe).unwrap();
+        {
+            let got = &vcpu.state().sregs;
+            assert_eq!((got.ss.unusable, got.ss.present, got.ss.db), (1, 0, 0));
+            assert_eq!(
+                (
+                    got.ldt.unusable,
+                    got.ldt.present,
+                    got.ldt.segment_type,
+                    got.ldt.s
+                ),
+                (1, 0, 2, 0)
+            );
+            assert_eq!((got.ds.unusable, got.ds.g, got.ds.segment_type), (0, 1, 3));
+            assert_eq!(
+                (got.es.unusable, got.es.present, got.es.segment_type),
+                (1, 0, 2)
+            );
+            assert_eq!(got.tr.segment_type, 11);
+            assert_eq!(got.apic_base, 0xfee0_0800);
+        }
         vcpu.set_sregs(sregs).unwrap();
         assert!(
             vcpu.set_sregs(Sregs {
@@ -1529,6 +1632,67 @@ mod tests {
         vcpu.set_sregs(cached).unwrap();
         expect_halt(&mut session, &mut vcpu, |r| r.rsi, 0x6000_0011);
 
+        // Return to 16-bit real mode (`IF = 0`) and verify `#GP` injection
+        // arms `VINTR` in the VMCB and exits at `OUT` (`0x0382`) before I/O.
+        let mut rm_sregs = state::reset();
+        rm_sregs.cs.selector = 0;
+        rm_sregs.cs.base = 0;
+        vcpu.set_sregs(rm_sregs).unwrap();
+        if let X86Vcpu::Svm(ref mut svm_cpu) = vcpu {
+            svm_cpu.state.regs.rflags = RFLAGS_RESERVED_ONE;
+            svm_cpu.pending_exception = Some(SvmException::general_protection());
+            let (queued, injected) = svm_cpu
+                .prepare_vmcb_for_entry(PhysAddr::from_usize(0), None, true)
+                .unwrap();
+            assert_eq!(injected, None);
+            let ctrl = &svm_cpu.cpu.svm_controls().unwrap().image().control;
+            assert_eq!(
+                ctrl.event_inj.get(),
+                EVENTINJ_VALID | EVENTINJ_TYPE_EXCP | 13
+            );
+            assert!(ctrl.intercepts(SvmIntercept::Vintr));
+            assert_ne!(ctrl.int_control.get() & SVM_INT_CTL_V_IRQ, 0);
+            svm_cpu.rollback_unentered_events(queued);
+            svm_cpu.pending_exception = None;
+            svm_cpu.sync_stopped_blocking();
+        }
+        vcpu.state().regs = Regs {
+            rip: GP_WIN_TRIGGER_IP,
+            rsp: 0x2100,
+            rflags: RFLAGS_RESERVED_ONE,
+            rax: 0x4d,
+            ..Regs::default()
+        };
+        let next_exit_win =
+            |session: &mut super::super::Session<'_>, vcpu: &mut X86Vcpu, win: bool| {
+                for _ in 0..64 {
+                    match session.step(vcpu, win).unwrap() {
+                        Exit::Interrupt | Exit::Nothing => continue,
+                        other => return other,
+                    }
+                }
+                panic!("SVM guest made no progress across 64 exits");
+            };
+        match next_exit_win(&mut session, &mut vcpu, true) {
+            Exit::Arch(X86Exit::Window) => {
+                assert_eq!(vcpu.state().regs.rip, u64::from(GP_WIN_HANDLER_IP) + 2);
+                assert!(machine.ready(vcpu.state()));
+            }
+            other => panic!("expected Window at OUT after #GP sti;nop, got {other:?}"),
+        }
+        match next_exit_win(&mut session, &mut vcpu, false) {
+            Exit::PortIoWrite { exit, next_rip } => {
+                assert_eq!(exit.port.number(), 0xe9);
+                assert_eq!(exit.data & 0xff, 0x4d);
+                vcpu.state().complete_instruction(next_rip);
+            }
+            other => panic!("expected PortIoWrite after clearing window, got {other:?}"),
+        }
+        match next_exit_win(&mut session, &mut vcpu, false) {
+            Exit::Halt => {}
+            other => panic!("expected Halt after #GP OUT, got {other:?}"),
+        }
+
         drop(session);
         drop(vcpu);
         drop(machine);
@@ -1547,7 +1711,7 @@ mod tests {
         // VMCB.cr0 keeps the architectural CD/NW bits that userspace set, and
         // `KVM_GET_SREGS` reports the hardware value after the guest changes
         // CR0 (clearing CD/NW, or setting PE) between entries.
-        write_sregs_to_vmcb(&reset, RFLAGS_RESERVED_ONE, &mut vmcb);
+        write_sregs_to_vmcb(&reset, &mut vmcb);
         assert_eq!(vmcb.state.cr0.get(), 0x6000_0010);
         let mut sregs = reset;
         read_sregs_from_vmcb(&vmcb, &mut sregs);
@@ -1562,7 +1726,6 @@ mod tests {
                 cr0: CR0_PE,
                 ..reset
             },
-            RFLAGS_RESERVED_ONE,
             &mut vmcb,
         );
         assert_eq!(vmcb.state.cr0.get(), CR0_PE | CR0_ET);
@@ -1602,7 +1765,7 @@ mod tests {
             },
             ..reset
         };
-        write_sregs_to_vmcb(&no_ldt, RFLAGS_RESERVED_ONE, &mut vmcb);
+        write_sregs_to_vmcb(&no_ldt, &mut vmcb);
         assert_eq!(vmcb.state.ldtr.attr.get(), 0x0002);
         read_sregs_from_vmcb(&vmcb, &mut sregs);
         assert_eq!(
@@ -1614,6 +1777,81 @@ mod tests {
             ),
             (2, 0, 0, 1)
         );
+
+        // Usable data segments synthesize the accessed bit (`type |= 1`),
+        // unusable data segments keep their original type, TR synthesizes the
+        // busy bit (`type |= 2`), and usable LDTR preserves `type = 2`.
+        vmcb.state.ds.attr.set(0x0092);
+        vmcb.state.es.attr.set(0x0012);
+        vmcb.state.tr.attr.set(0x0089);
+        vmcb.state.ldtr.attr.set(0x0082);
+        read_sregs_from_vmcb(&vmcb, &mut sregs);
+        assert_eq!((sregs.ds.unusable, sregs.ds.segment_type), (0, 3));
+        assert_eq!((sregs.es.unusable, sregs.es.segment_type), (1, 2));
+        assert_eq!((sregs.tr.unusable, sregs.tr.segment_type), (0, 11));
+        assert_eq!((sregs.ldt.unusable, sregs.ldt.segment_type), (0, 2));
+
+        // `SET_SREGS -> GET_SREGS` without an intervening `RUN` must normalize
+        // through the VMCB while preserving `apic_base` and keeping `SS.DPL`
+        // independent of any prior `RFLAGS.VM` value.
+        let mut direct = reset;
+        direct.cr0 = CR0_PE;
+        direct.ss.dpl = 0;
+        direct.ss.present = 0;
+        direct.ss.unusable = 1;
+        direct.ss.db = 1;
+        direct.ldt.present = 0;
+        direct.ldt.unusable = 1;
+        direct.ldt.segment_type = 2;
+        direct.ds.limit = 0xffff_ffff;
+        direct.ds.g = 0;
+        direct.ds.segment_type = 2;
+        direct.es.present = 0;
+        direct.es.unusable = 1;
+        direct.es.segment_type = 2;
+        direct.tr.segment_type = 9;
+        direct.apic_base = 0xfee0_0800;
+        apply_sregs_to_vmcb(&mut direct, &mut vmcb);
+        assert_eq!((direct.ss.unusable, direct.ss.db, direct.ss.dpl), (1, 0, 0));
+        assert_eq!((direct.ldt.unusable, direct.ldt.segment_type), (1, 2));
+        assert_eq!((direct.ds.g, direct.ds.segment_type), (1, 3));
+        assert_eq!((direct.es.unusable, direct.es.segment_type), (1, 2));
+        assert_eq!(direct.tr.segment_type, 11);
+        assert_eq!(direct.apic_base, 0xfee0_0800);
+
+        // `EVENTINJ` of a synchronous exception (`#GP`) must still arm `VINTR`
+        // when `request_interrupt_window` is set or an external IRQ is waiting.
+        let stopped = State {
+            model: super::super::model::Model::reset(),
+            delivered: false,
+            interrupt_shadow: false,
+            pending_gp: true,
+            regs: Regs {
+                rip: 0x1000,
+                rflags: RFLAGS_RESERVED_ONE,
+                ..Regs::default()
+            },
+            sregs: reset,
+        };
+        for (pending_irq, req_win) in [(None, true), (Some(0x40), false)] {
+            vmcb.clear_control();
+            let injected = prepare_vmcb_image_for_entry(
+                &mut vmcb,
+                &stopped,
+                1,
+                PhysAddr::from_usize(0x2000),
+                Some(SvmException::general_protection()),
+                pending_irq,
+                req_win,
+            );
+            assert_eq!(injected, None);
+            assert_eq!(
+                vmcb.control.event_inj.get(),
+                EVENTINJ_VALID | EVENTINJ_TYPE_EXCP | 13
+            );
+            assert!(vmcb.control.intercepts(SvmIntercept::Vintr));
+            assert_ne!(vmcb.control.int_control.get() & SVM_INT_CTL_V_IRQ, 0);
+        }
     }
 
     fn verify_svm_admission_and_exit_atomicity() {

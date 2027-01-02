@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -865,6 +866,95 @@ static void check_mmio_fragments(int kvm, size_t size)
     puts("KVM MMIO: 3+1 byte read and write passed");
 }
 
+static int host_has_svm(void)
+{
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) && (ecx & (1u << 2)) != 0;
+}
+
+/* Exercise AMD SVM segment normalization through KVM_SET_SREGS -> KVM_GET_SREGS
+ * without an intervening KVM_RUN, and verify request_interrupt_window / queued
+ * external IRQs remain armed when an emulated RDMSR queues #GP on entry. */
+static void check_svm_sregs_and_irq_window(int kvm, size_t size)
+{
+    const uint8_t trigger[] = {
+        0x66, 0xb9, 0xff, 0xff, 0xff, 0xff, /* mov ecx, 0xffffffff */
+        0x0f, 0x32,                         /* rdmsr -> #GP */
+    };
+    struct guest g = guest_at(kvm, size, trigger, sizeof(trigger));
+    struct kvm_sregs s, out;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+
+    struct kvm_sregs custom = s;
+    custom.ss.present = 0;
+    custom.ss.unusable = 1;
+    custom.ss.db = 1;
+    custom.ldt.present = 0;
+    custom.ldt.unusable = 1;
+    custom.ldt.type = 2;
+    custom.ldt.s = 0;
+    custom.ds.limit = 0xffffffffu;
+    custom.ds.g = 0;
+    custom.ds.type = 2;
+    custom.ds.present = 1;
+    custom.ds.unusable = 0;
+    custom.es.present = 0;
+    custom.es.unusable = 1;
+    custom.es.type = 2;
+    custom.tr.type = 9;
+    custom.apic_base = 0xfee00800ULL;
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &custom) == 0);
+    memset(&out, 0, sizeof(out));
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &out) == 0);
+    CHECK(out.ss.unusable == 1 && out.ss.present == 0 && out.ss.db == 0);
+    CHECK(out.ldt.unusable == 1 && out.ldt.present == 0 && out.ldt.type == 2 && out.ldt.s == 0);
+    CHECK(out.ds.unusable == 0 && out.ds.g == 1 && out.ds.type == 3);
+    CHECK(out.es.unusable == 1 && out.es.present == 0 && out.es.type == 2);
+    CHECK(out.tr.type == 11);
+    CHECK(out.apic_base == 0xfee00800ULL);
+
+    /* Restore runnable real-mode segments with IVT at 0x1400. */
+    s.idt.base = 0x1400;
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+    const uint8_t gp_vec[] = {0x00, 0x12, 0x00, 0x00}; /* #GP -> 0000:1200 */
+    const uint8_t gp_isr[] = {
+        0xfb, 0x90,       /* sti; nop */
+        0xe6, 0xe9,       /* out 0xe9, al (at 0x1202) */
+        0xf4,             /* hlt */
+    };
+    const uint8_t irq_handler[] = {0x04, 0x15, 0x00, 0x00, 0x43, 0xcf}; /* 0x40 -> inc bx; iret */
+    memcpy(g.ram + 0x400 + 13 * 4, gp_vec, sizeof(gp_vec));
+    memcpy(g.ram + 0x200, gp_isr, sizeof(gp_isr));
+    memcpy(g.ram + 0x500, irq_handler, sizeof(irq_handler));
+
+    struct kvm_regs regs = {.rip = 0x1000, .rsp = 0x2000, .rflags = 2, .rax = 0x4d};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+    g.run->request_interrupt_window = 1;
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_IRQ_WINDOW_OPEN);
+    CHECK(g.run->if_flag && g.run->ready_for_interrupt_injection);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0 && regs.rip == 0x1202);
+    g.run->request_interrupt_window = 0;
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_IO && g.run->io.direction == KVM_EXIT_IO_OUT);
+    CHECK(g.run->io.port == 0xe9 && ((uint8_t *)g.run)[g.run->io.data_offset] == 0x4d);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+
+    /* Queuing an external IRQ while IF=0 before #GP must also deliver at 0x1202. */
+    regs = (struct kvm_regs){.rip = 0x1000, .rsp = 0x2000, .rflags = 2, .rax = 0x4e, .rbx = 0};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+    struct kvm_interrupt irq = {.irq = 0x40};
+    CHECK(ioctl(g.cpu, KVM_INTERRUPT, &irq) == 0);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_IO && g.run->io.direction == KVM_EXIT_IO_OUT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0 && regs.rbx == 1);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    release_guest(g, size);
+    puts("KVM SVM: sregs ioctl normalization and #GP IRQ window passed");
+}
+
 #ifndef KVM_PASSED_TAG
 #define KVM_PASSED_TAG "KVM_VMX_PASSED"
 #endif
@@ -908,6 +998,8 @@ int main(int argc, char **argv)
     check_pair(kvm, (size_t)size, argc == 2);
     check_mmio(kvm, (size_t)size);
     check_mmio_fragments(kvm, (size_t)size);
+    if (host_has_svm())
+        check_svm_sregs_and_irq_window(kvm, (size_t)size);
     CHECK(close(kvm) == 0);
     puts(KVM_PASSED_TAG);
     return 0;
